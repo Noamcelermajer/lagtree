@@ -1,7 +1,11 @@
 //! Runs real programs that every Windows has.
 
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
 use super::*;
 use crate::model::ProcessSpan;
+use crate::stream::RecordedOutput;
 
 /// Interrupts are counted for the whole process, so runs must not overlap.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -121,14 +125,21 @@ fn tree_shows_who_started_whom() {
 #[test]
 fn background_process_does_not_hold_up_the_end() {
     for mode in [IoMode::Pipe, IoMode::Pty] {
+        let _serial = serial();
         let begun = Instant::now();
         // Runs for about 7 seconds and keeps the output open.
-        let outcome = run_ok(mode, &["cmd", "/c", "start /b ping -n 8 127.0.0.1 & echo done"]);
+        let command = ["cmd", "/c", "start /b ping -n 8 127.0.0.1 & echo done"];
+        let outcome = run(&options(mode, &command)).unwrap();
         assert!(begun.elapsed() < Duration::from_secs(6), "{mode:?}: {:?}", begun.elapsed());
         assert!(texts(&outcome).contains(&"done"));
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.warnings.len(), 1);
-        assert!(outcome.warnings[0].starts_with("1 background process was still running"));
+        let warning = &outcome.warnings[0];
+        assert!(warning.starts_with("1 background process was still running"));
+        assert_eq!(warning.contains("later output is not shown"), mode == IoMode::Pipe);
+        assert_eq!(warning.contains("pseudo console was closed"), mode == IoMode::Pty);
+        assert!(outcome.processes.iter().all(|p| p.end_ms <= outcome.wall_ms));
+        assert_eq!(outcome.processes.iter().filter(|p| !p.exited).count(), 1);
     }
 }
 
@@ -206,17 +217,135 @@ fn long_paths_can_be_started() {
     let _ = std::fs::remove_dir_all(format!(r"\\?\{}", dir.0.display()));
 }
 
+/// Stands for a terminal that is paused, or whose reader has left.
+#[derive(Default)]
+struct Trouble {
+    /// Showing anything takes until this file exists, and a second longer.
+    paused_until: Option<PathBuf>,
+    gone: Option<StreamKind>,
+}
+
+impl Trouble {
+    fn wait(&mut self) {
+        let Some(file) = self.paused_until.take() else { return };
+        let begun = Instant::now();
+        while !file.exists() && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+impl OutputHandler for Trouble {
+    fn on_bytes(&mut self, _stream: StreamKind, _now_ms: f64, _chunk: &[u8]) {
+        self.wait();
+    }
+
+    fn on_tick(&mut self, _now_ms: f64, _active: &dyn Fn() -> String) {
+        self.wait();
+    }
+
+    fn finish(&mut self, _now_ms: f64) {}
+
+    fn reader_gone(&self, stream: StreamKind) -> bool {
+        self.gone == Some(stream)
+    }
+
+    fn take_output(&mut self) -> RecordedOutput {
+        RecordedOutput::default()
+    }
+}
+
 #[test]
-fn warning_tells_what_happened_to_background_processes() {
-    assert_eq!(
-        left_running_warning(1, 1),
-        "1 background process was still running when the command finished"
-    );
-    assert_eq!(
-        left_running_warning(1, 0),
-        "1 background process was still running when the command finished and ended when its \
-         pseudo console was closed"
-    );
-    assert!(left_running_warning(3, 1)
-        .ends_with("and 2 of them ended when its pseudo console was closed"));
+fn a_paused_terminal_does_not_make_the_command_look_slower() {
+    for mode in [IoMode::Pipe, IoMode::Pty] {
+        let _serial = serial();
+        let dir = TempDir::new("paused");
+        let marker = dir.0.join("done");
+        let script = format!("echo x& ping -n 2 127.0.0.1 >nul& echo y> {}", marker.display());
+        let trouble = Trouble { paused_until: Some(marker), ..Trouble::default() };
+        let begun = Instant::now();
+        let options = options(mode, &["cmd", "/c", &script]);
+        let outcome = run_with(&options, |_| Box::new(trouble)).unwrap();
+        let hidden_ms = begun.elapsed().as_secs_f64() * 1000.0 - outcome.wall_ms;
+        assert!(hidden_ms > 800.0, "{mode:?}: the pause was measured, {hidden_ms}");
+    }
+}
+
+#[test]
+fn closing_the_pseudo_console_ends_a_command_nobody_reads() {
+    let _serial = serial();
+    let trouble = Trouble { gone: Some(StreamKind::Pty), ..Trouble::default() };
+    let begun = Instant::now();
+    let options = options(IoMode::Pty, &["ping", "-n", "30", "127.0.0.1"]);
+    let outcome = run_with(&options, |_| Box::new(trouble)).unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(15));
+    assert!(outcome.exit_code != 0 && !outcome.interrupted);
+}
+
+#[test]
+fn a_pipe_nobody_reads_is_closed() {
+    let (read, write) = pipe().unwrap();
+    let trouble = Trouble { gone: Some(StreamKind::Stdout), ..Trouble::default() };
+    let pump = Pump::start(Instant::now(), Box::new(trouble), no_display());
+    spawn_reader(pump.inlet(StreamKind::Stdout), read);
+    let begun = Instant::now();
+    while console::write_all(&write, b"x").is_ok() {
+        assert!(begun.elapsed() < Duration::from_secs(20), "the writer never finds out");
+    }
+    assert!(pump.reader_gone(StreamKind::Stdout));
+}
+
+fn no_display() -> Display {
+    let running = Collector::start(&Job::new().unwrap(), Instant::now()).running();
+    Display { opts: options(IoMode::Pipe, &[]), running, pty: None }
+}
+
+#[test]
+fn batch_files_are_recognised_by_any_name() {
+    let dir = TempDir::new("batch-names");
+    let script = dir.file("show.cmd", "@echo off\r\necho first=%1\r\n");
+    for odd in ["", ".", " ", ". .", r"\x\..", r"\."] {
+        let name = format!("{script}{odd}");
+        let outcome = run_ok(IoMode::Pipe, &[&name, "a&echo PWNED"]);
+        assert_eq!(texts(&outcome), ["first=\"a&echo PWNED\""], "{name:?}");
+    }
+}
+
+#[test]
+fn ordinary_programs_keep_their_name() {
+    let target = process::build_target(&[r"C:\Windows\.\System32\cmd.exe".to_string()]).unwrap();
+    assert_eq!(target.command_line, r#""C:\Windows\.\System32\cmd.exe""#);
+}
+
+#[test]
+fn shell_commands_get_a_hint() {
+    assert!(error(&["assoc", ".txt"]).to_string().ends_with("/c \"assoc .txt\""));
+    assert!(error(&["whoami /all"]).to_string().ends_with(" lagtree -- whoami /all"));
+}
+
+#[test]
+fn code_page_stays_set_in_the_pseudo_console() {
+    let (console, _input, output) = PseudoConsole::open(80, 24).unwrap();
+    console.set_code_page(65001).unwrap();
+    let chcp = ["cmd", "/c", "chcp"].map(String::from);
+    let target = process::build_target(&chcp).unwrap();
+    let process = Suspended::create(&target, console.attributes().unwrap(), None).unwrap();
+    process::watch_exit(Arc::new(process.launch(None).unwrap())).recv().unwrap();
+    console.close_in_background();
+
+    let handler = make_handler(&options(IoMode::Pty, &[]), IoMode::Pty);
+    let pump = Pump::start(Instant::now(), handler, no_display());
+    spawn_reader(pump.inlet(StreamKind::Pty), output);
+    pump.drain(&mut || pump.inlets_closed());
+    let lines = pump.finish(&mut || false).unwrap().lines;
+    assert!(lines.iter().any(|l| l.text.contains("65001")), "{lines:?}");
+}
+
+#[test]
+fn warning_tells_which_processes_ended_with_the_console() {
+    assert_eq!(closed_with_console(1, 1), "");
+    assert_eq!(closed_with_console(1, 0), " and ended when its pseudo console was closed");
+    assert_eq!(closed_with_console(3, 0), " and ended when their pseudo console was closed");
+    assert!(closed_with_console(3, 1).starts_with(" and 2 of them ended"));
 }

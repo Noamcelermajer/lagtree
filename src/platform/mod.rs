@@ -5,9 +5,10 @@ use std::io::{self, IsTerminal};
 
 use crate::model::{RawRunOutcome, RunOptions};
 
-#[allow(dead_code)]
 mod cpu_history;
+mod hints;
 mod interrupts;
+mod pump;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
@@ -44,4 +45,43 @@ pub fn terminal_size() -> (u16, u16) {
 pub fn prepare_terminal() {
     #[cfg(windows)]
     windows::enable_vt_output();
+}
+
+/// The warning about processes that the command left behind. `output_open`: some of them
+/// can still write to the command's output, which ends together with lagtree.
+fn left_running_warning(count: usize, output_open: bool) -> String {
+    let (processes, lost) = if count == 1 {
+        ("process was", "its later output is not shown, and it may fail when it writes more")
+    } else {
+        (
+            "processes were",
+            "their later output is not shown, and they may fail when they write more",
+        )
+    };
+    let mut text =
+        format!("{count} background {processes} still running when the command finished");
+    if output_open {
+        text.push_str("; ");
+        text.push_str(lost);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_about_processes_left_behind() {
+        assert_eq!(
+            left_running_warning(1, false),
+            "1 background process was still running when the command finished"
+        );
+        assert_eq!(
+            left_running_warning(1, true),
+            "1 background process was still running when the command finished; its later output \
+             is not shown, and it may fail when it writes more"
+        );
+        assert!(left_running_warning(2, true).ends_with("and they may fail when they write more"));
+    }
 }

@@ -6,6 +6,9 @@
 use std::ffi::{c_int, c_void};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
+
+use crate::platform::interrupts::Insistence;
 
 /// Signals that ask for termination.
 const WATCHED: [c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -41,6 +44,24 @@ pub(super) fn count_interrupt() {
 
 pub(super) fn interrupts() -> u32 {
     INTERRUPTS.load(Ordering::SeqCst)
+}
+
+/// Counts the interrupts since a certain moment.
+#[derive(Default)]
+pub(super) struct Interrupts {
+    before: u32,
+    insistence: Insistence,
+}
+
+impl Interrupts {
+    pub fn from_now_on() -> Self {
+        Self { before: interrupts(), insistence: Insistence::default() }
+    }
+
+    /// The user wants an end, no matter what is lost.
+    pub fn insisting(&mut self) -> bool {
+        self.insistence.update(interrupts() - self.before, Instant::now())
+    }
 }
 
 extern "C" fn on_signal(signal: c_int, info: *mut libc::siginfo_t, _context: *mut c_void) {

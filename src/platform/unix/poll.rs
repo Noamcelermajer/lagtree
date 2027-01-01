@@ -155,24 +155,6 @@ pub(super) fn read_some(mut from: &File, buf: &mut [u8], stop: &StopSignal) -> O
     }
 }
 
-/// Read without waiting. `None` if there is nothing (left) to read.
-pub(super) fn read_available(mut from: &File, buf: &mut [u8], stop: &StopSignal) -> Option<usize> {
-    loop {
-        let (fd, stop) = (from.as_raw_fd(), stop.0.as_raw_fd());
-        match system_wait(fd, Interest::Read, stop, Some(Duration::ZERO)) {
-            Ok((true, _)) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            _ => return None,
-        }
-        match from.read(buf) {
-            Ok(0) => return None,
-            Ok(n) => return Some(n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-}
-
 /// Write everything to a non-blocking descriptor. Gives up when asked to stop, or if the
 /// other side accepts nothing for the time of `patience`.
 pub(super) fn write_all(
@@ -248,8 +230,6 @@ mod tests {
         drop(stopper);
         let mut buf = [0u8; 16];
         assert_eq!(read_some(&a, &mut buf, &stop), None);
-        assert_eq!(read_available(&a, &mut buf, &stop), Some(4), "but nothing is lost");
-        assert_eq!(read_available(&a, &mut buf, &stop), None);
     }
 
     #[test]

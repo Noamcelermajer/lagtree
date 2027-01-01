@@ -79,8 +79,22 @@ pub(super) fn resolve_executable(cmd: &str) -> io::Result<PathBuf> {
     ))
 }
 
-pub(super) fn is_batch_script(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+/// The path to run if `exe` is a batch file. Windows ignores dots and blanks at the end of
+/// a name and resolves `..`, so it also runs `x.bat.` and `x.bat\y\..` through `cmd.exe`.
+pub(super) fn batch_script(exe: &Path) -> io::Result<Option<PathBuf>> {
+    let is_batch = |path: &Path| {
+        let name = path.as_os_str().to_string_lossy().to_ascii_lowercase();
+        name.ends_with(".cmd") || name.ends_with(".bat")
+    };
+    let full = std::path::absolute(exe)?;
+    Ok(is_batch(&full).then(|| {
+        // The script sees this path as `%0`, so it stays as it is where possible.
+        if is_batch(exe) {
+            exe.to_path_buf()
+        } else {
+            full
+        }
+    }))
 }
 
 /// Quote one argument for programs that use the standard `CommandLineToArgvW` rules.
@@ -108,14 +122,14 @@ pub(super) fn quote_win32_arg(arg: &str) -> String {
     out
 }
 
-fn system_cmd_exe() -> PathBuf {
+pub(super) fn system_directory() -> PathBuf {
     let mut buf = [0u16; 260];
     // SAFETY: the length is the capacity of the buffer.
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if len == 0 || len >= buf.len() {
-        return PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        return PathBuf::from(r"C:\Windows\System32");
     }
-    PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])).join("cmd.exe")
+    PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]))
 }
 
 /// Build the `cmd.exe` command line that runs a batch script.
@@ -156,7 +170,7 @@ pub(super) fn build_batch_command_line(
             format!("the command line is longer than cmd.exe allows ({MAX_BATCH_LINE} characters)"),
         ));
     }
-    Ok((system_cmd_exe(), line))
+    Ok((system_directory().join("cmd.exe"), line))
 }
 
 fn push_batch_arg(line: &mut String, arg: &str) {
@@ -268,8 +282,16 @@ mod tests {
 
     #[test]
     fn detects_batch_files() {
-        assert!(is_batch_script(Path::new("npm.CMD")));
-        assert!(is_batch_script(Path::new("a.bat")));
-        assert!(!is_batch_script(Path::new("a.exe")));
+        let script = |path: &str| batch_script(Path::new(path)).unwrap();
+        for plain in ["npm.CMD", r".\a.bat", r"C:\x y\a.bat"] {
+            assert_eq!(script(plain).as_deref(), Some(Path::new(plain)));
+        }
+        for odd in ["a.bat.", "a.bat ", "a.bat. .", "a.bat/b/..", "a.bat/."] {
+            let found = script(&format!(r"C:\x\{odd}")).unwrap_or_else(|| panic!("{odd}"));
+            assert!(found.to_string_lossy().starts_with(r"C:\x\a.bat"), "{odd}: {found:?}");
+        }
+        for other in ["a.exe", "a", "bat", "a.bat.exe", r"a.bat\b.exe"] {
+            assert_eq!(script(other), None, "{other}");
+        }
     }
 }

@@ -4,56 +4,37 @@ mod cmdline;
 mod collector;
 mod console;
 mod handle;
+mod process;
+mod pseudo_console;
 
-use std::ffi::{c_void, OsStr};
 use std::io;
-use std::marker::PhantomData;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    DuplicateHandle, DUPLICATE_SAME_ACCESS, FALSE, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
-    TRUE, WAIT_TIMEOUT,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-};
-use windows_sys::Win32::System::Console::{
-    ClosePseudoConsole, CreatePseudoConsole, GetStdHandle, ResizePseudoConsole,
-    SetConsoleCtrlHandler, COORD, CTRL_BREAK_EVENT, CTRL_C_EVENT, HPCON, STD_INPUT_HANDLE,
-};
-use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
-use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
-};
+use windows_sys::Win32::Foundation::{FALSE, TRUE};
+use windows_sys::Win32::Storage::FileSystem::ReadFile;
+use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
+use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 
-use self::collector::{Collector, Job};
+use self::collector::{Collector, Job, Running};
 use self::console::InputForwarder;
-use self::handle::{check, pipe, OwnedHandle};
+use self::handle::{pipe, OwnedHandle};
+use self::process::{AttributeList, Suspended};
+use self::pseudo_console::PseudoConsole;
 use super::interrupts::Insistence;
+use super::left_running_warning;
+use super::pump::{Host, Inlet, Pump, TICK};
 use crate::label;
 use crate::model::{CaptureMethod, IoMode, RawRunOutcome, RunOptions, StreamKind};
 use crate::stream::{inner_cols, make_handler, OutputHandler};
 
 pub(crate) use self::console::{enable_vt_output, terminal_size};
 
-const ERROR_BAD_EXE_FORMAT: i32 = 193;
-const ERROR_EXE_MACHINE_TYPE_MISMATCH: i32 = 216;
-const ERROR_ELEVATION_REQUIRED: i32 = 740;
 const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
-/// Output counts as over after this much silence, once the command has exited.
-const DRAIN_QUIET: Duration = Duration::from_millis(250);
-/// What the command left behind may keep printing for this long before it is cut off.
-const DRAIN_MAX: Duration = Duration::from_secs(3);
+/// Programs in a pseudo console normally end this soon after it was closed.
+const CLOSING: Duration = Duration::from_millis(250);
 
 /// How often the user asked to stop (Ctrl+C, Ctrl+Break).
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
@@ -95,380 +76,79 @@ impl Drop for CtrlGuard {
     }
 }
 
-struct Target {
-    exe: PathBuf,
-    command_line: String,
+/// Counts the interrupts since a certain moment.
+#[derive(Default)]
+struct Interrupts {
+    before: u32,
+    insistence: Insistence,
 }
 
-impl Target {
-    /// The form of the path that `CreateProcessW` accepts, which has a length limit.
-    fn application_name(&self) -> io::Result<PathBuf> {
-        let plain = std::path::absolute(&self.exe)?;
-        let text = plain.to_string_lossy();
-        if text.len() < 248 || text.starts_with(r"\\") {
-            return Ok(plain);
-        }
-        Ok(PathBuf::from(format!(r"\\?\{text}")))
+impl Interrupts {
+    fn from_now_on() -> Self {
+        let before = INTERRUPTS.load(Ordering::SeqCst);
+        Self { before, insistence: Insistence::default() }
+    }
+
+    /// The user wants an end, no matter what is lost.
+    fn insisting(&mut self) -> bool {
+        let count = INTERRUPTS.load(Ordering::SeqCst) - self.before;
+        self.insistence.update(count, Instant::now())
     }
 }
 
-fn build_target(command: &[String]) -> io::Result<Target> {
-    let (program, args) = command
-        .split_first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no command given"))?;
-    if command.iter().any(|a| a.contains('\0')) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "an argument contains NUL"));
-    }
-    let exe = cmdline::resolve_executable(program)?;
-    if cmdline::is_batch_script(&exe) {
-        let (exe, command_line) = cmdline::build_batch_command_line(&exe, args)?;
-        return Ok(Target { exe, command_line });
-    }
-    // argv[0] cannot contain escapes, it is always wrapped in plain quotes.
-    let mut command_line = format!("\"{}\"", exe.to_string_lossy());
-    for arg in args {
-        command_line.push(' ');
-        command_line.push_str(&cmdline::quote_win32_arg(arg));
-    }
-    Ok(Target { exe, command_line })
+/// Everything that exists only in PTY mode.
+struct Pty {
+    console: PseudoConsole,
+    input: Arc<OwnedHandle>,
 }
 
-fn wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
-}
-
-/// A pseudo console. Dropping it closes the console and everything attached to it.
-struct PseudoConsole {
-    hpc: HPCON,
-}
-
-impl PseudoConsole {
-    /// Returns the console, the write end of its input and the read end of its output.
-    fn open(cols: u16, rows: u16) -> io::Result<(Self, OwnedHandle, OwnedHandle)> {
-        let (in_read, in_write) = pipe()?;
-        let (out_read, out_write) = pipe()?;
-        let mut hpc: HPCON = 0;
-        // SAFETY: both handles are valid; the console duplicates them.
-        let hr = unsafe {
-            CreatePseudoConsole(coord(cols, rows), in_read.raw(), out_write.raw(), 0, &mut hpc)
-        };
-        if hr < 0 {
-            return Err(io::Error::from_raw_os_error(hr));
-        }
-        Ok((Self { hpc }, in_write, out_read))
+impl Pty {
+    fn size(opts: &RunOptions, (cols, rows): (u16, u16)) -> (u16, u16) {
+        (inner_cols(opts, cols), rows.max(5))
     }
 
-    /// Close without waiting. Depending on the Windows version closing blocks until
-    /// everything that still runs in the console is gone.
-    fn close_in_background(self) {
-        std::thread::spawn(move || drop(self));
+    /// Returns it together with the read end of its output.
+    fn open(opts: &RunOptions) -> io::Result<(Arc<Self>, OwnedHandle)> {
+        let (cols, rows) = Self::size(opts, (opts.term_cols, opts.term_rows));
+        let (console, input, output) = PseudoConsole::open(cols, rows)?;
+        Ok((Arc::new(Self { console, input: Arc::new(input) }), output))
+    }
+}
+
+/// What the display thread gets to see.
+struct Display {
+    opts: RunOptions,
+    running: Running,
+    pty: Option<Arc<Pty>>,
+}
+
+impl Host for Display {
+    fn waiting_on(&self) -> String {
+        self.running.with(|active| label::waiting_on(active))
+    }
+
+    fn terminal_size(&self) -> Option<(u16, u16)> {
+        terminal_size()
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        // SAFETY: `hpc` is open as long as `self` lives.
-        unsafe { ResizePseudoConsole(self.hpc, coord(cols, rows)) };
-    }
-}
-
-impl Drop for PseudoConsole {
-    fn drop(&mut self) {
-        // SAFETY: closed exactly once.
-        unsafe { ClosePseudoConsole(self.hpc) };
-    }
-}
-
-fn coord(cols: u16, rows: u16) -> COORD {
-    let clamp = |v: u16| i16::try_from(v).unwrap_or(i16::MAX).max(1);
-    COORD { X: clamp(cols), Y: clamp(rows) }
-}
-
-/// A process attribute list with one attribute.
-struct AttributeList<'a> {
-    // `usize` elements keep the opaque list suitably aligned.
-    buf: Vec<usize>,
-    /// The list only points to the handles.
-    _handles: PhantomData<&'a [HANDLE]>,
-}
-
-impl<'a> AttributeList<'a> {
-    fn with_console(console: &PseudoConsole) -> io::Result<Self> {
-        // SAFETY: for this attribute the value is the console handle itself.
-        unsafe {
-            Self::new(
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                console.hpc as *const _,
-                size_of::<HPCON>(),
-            )
+        if let Some(pty) = &self.pty {
+            let (cols, rows) = Pty::size(&self.opts, (cols, rows));
+            pty.console.resize(cols, rows);
         }
     }
 
-    /// The child inherits exactly these handles. Without a list it would get every
-    /// inheritable handle of this process, and keep pipes open that are not its own.
-    fn with_handles(handles: &'a [HANDLE]) -> io::Result<Self> {
-        // SAFETY: the lifetime keeps the array alive as long as the list.
-        unsafe {
-            Self::new(
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-            )
-        }
-    }
-
-    /// # Safety
-    /// `value` and `size` must be what `attribute` is documented to take, and memory that
-    /// `value` points to must outlive the list.
-    unsafe fn new(attribute: u32, value: *const c_void, size: usize) -> io::Result<Self> {
-        let mut needed = 0usize;
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut needed);
-        let mut buf = vec![0usize; needed.div_ceil(size_of::<usize>()).max(1)];
-        check(InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut needed))?;
-        let mut list = Self { buf, _handles: PhantomData };
-        check(UpdateProcThreadAttribute(
-            list.raw(),
-            0,
-            attribute as usize,
-            value,
-            size,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        ))?;
-        Ok(list)
-    }
-
-    fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.buf.as_mut_ptr().cast()
-    }
-}
-
-impl Drop for AttributeList<'_> {
-    fn drop(&mut self) {
-        // SAFETY: the list was initialised in `new`.
-        unsafe { DeleteProcThreadAttributeList(self.raw()) };
-    }
-}
-
-/// A created but not yet running process. Dropping it ends the process.
-struct Suspended {
-    process: Option<OwnedHandle>,
-    thread: OwnedHandle,
-}
-
-impl Suspended {
-    /// `std_handles` are inherited as stdin, stdout and stderr. With none, the child has
-    /// to get its handles from a pseudo console in `attributes`.
-    fn create(
-        target: &Target,
-        mut attributes: AttributeList<'_>,
-        std_handles: Option<&[HANDLE; 3]>,
-    ) -> io::Result<Self> {
-        let exe = wide(target.application_name()?.as_os_str());
-        let mut command_line = wide(OsStr::new(&target.command_line));
-        if command_line.len() > 32_767 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the command line is longer than Windows allows (32767 characters)",
-            ));
-        }
-        // SAFETY: an all-zero startup struct is valid.
-        let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.lpAttributeList = attributes.raw();
-        // With a pseudo console the standard handles stay null. Without this flag a child
-        // would inherit our own redirected stdout and bypass the pseudo console.
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        if let Some([stdin, stdout, stderr]) = std_handles {
-            startup.StartupInfo.hStdInput = *stdin;
-            startup.StartupInfo.hStdOutput = *stdout;
-            startup.StartupInfo.hStdError = *stderr;
-        }
-        // SAFETY: all strings are NUL-terminated and outlive the call, `startup` is
-        // fully initialised and its `cb` matches the flags.
-        let info = unsafe {
-            let mut info: PROCESS_INFORMATION = std::mem::zeroed();
-            let ok = CreateProcessW(
-                exe.as_ptr(),
-                command_line.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                i32::from(std_handles.is_some()),
-                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-                std::ptr::null(),
-                std::ptr::null(),
-                (&raw const startup.StartupInfo).cast(),
-                &mut info,
-            );
-            if ok == 0 {
-                return Err(describe_spawn_error(io::Error::last_os_error(), &target.exe));
-            }
-            info
-        };
-        Ok(Self {
-            process: Some(OwnedHandle::new(info.hProcess)?),
-            thread: OwnedHandle::new(info.hThread)?,
-        })
-    }
-
-    /// Put the process into the job and let it run.
-    fn launch(mut self, job: &Job) -> io::Result<OwnedHandle> {
-        let Some(process) = self.process.as_ref() else {
-            return Err(io::Error::other("the process is gone"));
-        };
-        // SAFETY: all handles are valid and owned.
-        unsafe {
-            check(AssignProcessToJobObject(job.raw(), process.raw()))?;
-            if ResumeThread(self.thread.raw()) == u32::MAX {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        self.process.take().ok_or_else(|| io::Error::other("the process is gone"))
-    }
-}
-
-impl Drop for Suspended {
-    fn drop(&mut self) {
-        if let Some(process) = &self.process {
-            // SAFETY: the handle is valid; the process never ran.
-            unsafe { TerminateProcess(process.raw(), 1) };
+    fn reply(&self, bytes: &[u8]) {
+        if let Some(pty) = &self.pty {
+            let _ = console::write_all(&pty.input, bytes);
         }
     }
 }
 
-/// The file exists at this point, so everything but a vanished file means that it cannot
-/// be executed.
-fn describe_spawn_error(err: io::Error, exe: &Path) -> io::Error {
-    let kind = match err.kind() {
-        io::ErrorKind::NotFound => io::ErrorKind::NotFound,
-        _ => io::ErrorKind::PermissionDenied,
-    };
-    let exe = exe.display();
-    let message = match err.raw_os_error() {
-        Some(ERROR_BAD_EXE_FORMAT | ERROR_EXE_MACHINE_TYPE_MISMATCH) => format!(
-            "{exe} is not a program Windows can run directly; start it through its interpreter, \
-             e.g. `lagtree -- python script.py` or `lagtree -- pwsh -File script.ps1`"
-        ),
-        Some(ERROR_ELEVATION_REQUIRED) => {
-            format!("{exe} needs administrator rights; run lagtree from an elevated prompt")
-        }
-        _ => format!("cannot start {exe}: {err}"),
-    };
-    io::Error::new(kind, message)
-}
-
-/// An inheritable handle for the child's stdin: ours, or `NUL`.
-fn child_stdin(null: bool) -> io::Result<OwnedHandle> {
-    if !null {
-        // SAFETY: duplicates our own stdin; failure falls through to NUL.
-        unsafe {
-            let ours = GetStdHandle(STD_INPUT_HANDLE);
-            if !ours.is_null() && ours != INVALID_HANDLE_VALUE {
-                let me = GetCurrentProcess();
-                let mut dup: HANDLE = std::ptr::null_mut();
-                if DuplicateHandle(me, ours, me, &mut dup, 0, TRUE, DUPLICATE_SAME_ACCESS) != 0 {
-                    return OwnedHandle::new(dup);
-                }
-            }
-        }
-    }
-    let name = wide(OsStr::new("NUL"));
-    // SAFETY: `name` is NUL-terminated.
-    let h = OwnedHandle::new(unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    })?;
-    h.set_inheritable(true)?;
-    Ok(h)
-}
-
-/// State shared between the reader threads and the main loop.
-struct Shared {
-    /// Taken out when the run is over. Output that arrives later is thrown away.
-    handler: Mutex<Option<Box<dyn OutputHandler>>>,
-    start: Instant,
-    open_readers: AtomicUsize,
-    /// Readers that have output which is not written yet.
-    busy_readers: AtomicUsize,
-    /// Milliseconds since `start` of the last output.
-    last_output: AtomicU64,
-}
-
-impl Shared {
-    fn now_ms(&self) -> f64 {
-        self.start.elapsed().as_secs_f64() * 1000.0
-    }
-
-    fn handler(&self) -> MutexGuard<'_, Option<Box<dyn OutputHandler>>> {
-        self.handler.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Like [`Shared::handler`], but `None` while a reader is using it. That can take
-    /// forever if the user's terminal is paused.
-    fn try_handler(&self) -> Option<MutexGuard<'_, Option<Box<dyn OutputHandler>>>> {
-        match self.handler.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    fn readers_done(&self) -> bool {
-        self.open_readers.load(Ordering::SeqCst) == 0
-    }
-
-    fn is_busy(&self) -> bool {
-        self.busy_readers.load(Ordering::SeqCst) > 0
-    }
-
-    fn touch(&self) {
-        self.last_output.store(self.now_ms() as u64, Ordering::SeqCst);
-    }
-
-    /// Wait until `done`, or until no output has arrived for a while. A reader that is
-    /// held up by a slow terminal is waited for, but not a program that never stops.
-    fn drain(&self, done: &dyn Fn() -> bool) {
-        let begun = Instant::now();
-        let step = Duration::from_millis(2);
-        let mut waited = Duration::ZERO;
-        while !done() {
-            if !self.is_busy() {
-                let silence = self.now_ms() - self.last_output.load(Ordering::SeqCst) as f64;
-                let quiet =
-                    begun.elapsed() > DRAIN_QUIET && silence > DRAIN_QUIET.as_secs_f64() * 1000.0;
-                if quiet || waited > DRAIN_MAX {
-                    break;
-                }
-                waited += step;
-            }
-            std::thread::sleep(step);
-        }
-    }
-}
-
-/// Takes one off a counter when dropped, so that also a panic leaves it correct.
-struct CountDown<'a>(&'a AtomicUsize);
-
-impl Drop for CountDown<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn spawn_reader(
-    shared: &Arc<Shared>,
-    from: OwnedHandle,
-    stream: StreamKind,
-    replies_to: Option<Arc<OwnedHandle>>,
-) {
-    let shared = Arc::clone(shared);
+/// Ends at the end of the output, or when nobody wants more of it. The handle is closed
+/// then.
+fn spawn_reader(inlet: Inlet, from: OwnedHandle) {
     std::thread::spawn(move || {
-        let _open = CountDown(&shared.open_readers);
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut read = 0u32;
@@ -482,42 +162,25 @@ fn spawn_reader(
                     std::ptr::null_mut(),
                 )
             };
-            if ok == 0 {
+            // A write of zero bytes looks like the end but is not.
+            if ok == 0 || (read > 0 && !inlet.push(&buf[..read as usize])) {
                 break;
             }
-            // A write of zero bytes looks like the end but is not.
-            if read == 0 {
-                continue;
-            }
-            shared.busy_readers.fetch_add(1, Ordering::SeqCst);
-            let _busy = CountDown(&shared.busy_readers);
-            shared.touch();
-            let now = shared.now_ms();
-            let replies = match shared.handler().as_mut() {
-                Some(handler) => {
-                    handler.on_bytes(stream, now, &buf[..read as usize]);
-                    handler.take_replies()
-                }
-                // Keep reading so that what was left behind does not block.
-                None => Vec::new(),
-            };
-            if let (Some(to), false) = (&replies_to, replies.is_empty()) {
-                let _ = console::write_all(to, &replies);
-            }
-            shared.touch();
         }
     });
 }
 
-/// Everything that exists only in PTY mode.
-struct Pty {
-    console: PseudoConsole,
-    input: Arc<OwnedHandle>,
+pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
+    run_with(opts, |mode| make_handler(opts, mode))
 }
 
-pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
+/// `handler` is told the I/O mode that is actually used.
+fn run_with(
+    opts: &RunOptions,
+    handler: impl FnOnce(IoMode) -> Box<dyn OutputHandler>,
+) -> io::Result<RawRunOutcome> {
     enable_vt_output();
-    let target = build_target(&opts.command)?;
+    let target = process::build_target(&opts.command)?;
     let mut warnings = Vec::new();
     let job = Job::new()?;
     // From here on an interrupt has to end the child, not just lagtree.
@@ -526,12 +189,18 @@ pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
     // Prepare the child's side of stdin/stdout/stderr.
     let mut mode = opts.mode;
     let mut pty = None;
-    let mut pty_output = None;
+    let mut readers = Vec::new();
     if mode == IoMode::Pty {
-        match PseudoConsole::open(inner_cols(opts, opts.term_cols), opts.term_rows.max(5)) {
-            Ok((console, input, output)) => {
-                pty = Some(Pty { console, input: Arc::new(input) });
-                pty_output = Some(output);
+        match Pty::open(opts) {
+            Ok((opened, output)) => {
+                if let Err(e) = opened.console.adopt_code_page() {
+                    warnings.push(format!(
+                        "the code page of your console could not be set for the command ({e}), \
+                         some characters may be wrong"
+                    ));
+                }
+                pty = Some(opened);
+                readers.push((StreamKind::Pty, output));
             }
             Err(e) => {
                 warnings.push(format!("no pseudo console available ({e}), used pipes instead"));
@@ -539,13 +208,10 @@ pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
             }
         }
     }
-
-    let mut readers = Vec::new();
-    let suspended = if let (Some(pty), Some(output)) = (&pty, pty_output) {
-        readers.push((StreamKind::Pty, output));
-        Suspended::create(&target, AttributeList::with_console(&pty.console)?, None)?
+    let suspended = if let Some(pty) = &pty {
+        Suspended::create(&target, pty.console.attributes()?, None)?
     } else {
-        let stdin = child_stdin(opts.null_stdin)?;
+        let stdin = process::child_stdin(opts.null_stdin)?;
         let (out_read, out_write) = pipe()?;
         let (err_read, err_write) = pipe()?;
         out_write.set_inheritable(true)?;
@@ -560,16 +226,11 @@ pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
 
     let start = Instant::now();
     let collector = Collector::start(&job, start);
-    let shared = Arc::new(Shared {
-        handler: Mutex::new(Some(make_handler(opts, mode))),
-        start,
-        open_readers: AtomicUsize::new(readers.len()),
-        busy_readers: AtomicUsize::new(0),
-        last_output: AtomicU64::new(0),
-    });
-    let process = suspended.launch(&job)?;
+    let display = Display { opts: opts.clone(), running: collector.running(), pty: pty.clone() };
+    let pump = Pump::start(start, handler(mode), display);
+    let process = Arc::new(suspended.launch(Some(&job))?);
     for (stream, from) in readers {
-        spawn_reader(&shared, from, stream, pty.as_ref().map(|p| Arc::clone(&p.input)));
+        spawn_reader(pump.inlet(stream), from);
     }
     let input = match &pty {
         Some(p) if opts.null_stdin => {
@@ -581,120 +242,111 @@ pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
         None => None,
     };
 
-    wait_for_exit(opts, &process, &job, &shared, &collector, pty.as_ref());
-    let wall_ms = shared.now_ms();
-    let interrupts = INTERRUPTS.load(Ordering::SeqCst);
-
-    let mut code = 0u32;
-    // SAFETY: the process handle is valid.
-    check(unsafe { GetExitCodeProcess(process.raw(), &mut code) })?;
+    let exited_at = wait_for_exit(&process, &job, &pump, &collector, pty.as_deref());
+    // Everything that is reported ends here, whatever goes on in the background.
+    let wall_ms = exited_at.duration_since(start).as_secs_f64() * 1000.0;
+    let cpu_ms = job.accounting().map(|a| a.cpu_ms).ok();
+    collector.end_run(wall_ms);
+    let interrupted = INTERRUPTS.load(Ordering::SeqCst) > 0;
+    let code = process::exit_code(&process)?;
 
     // Collect what is still in flight. Something the command left running may hold the
     // pipes open for as long as it lives, so this has to be bounded.
-    let in_pty = pty.is_some();
-    shared.drain(&|| collector.all_exited() && (in_pty || shared.readers_done()));
-    let left_running = job.accounting().map(|a| a.active_processes).unwrap_or(0);
+    let mut interrupts = Interrupts::from_now_on();
+    pump.drain(&mut || {
+        interrupts.insisting()
+            || (collector.all_exited() && (pty.is_some() || pump.inlets_closed()))
+    });
+    let output_open = pty.is_none() && !pump.inlets_closed();
+    let accounting = job.accounting().unwrap_or_default();
+    let (processes, late) = collector.finish(wall_ms);
+    let missed = (accounting.total_processes as usize).saturating_sub(processes.len() + late);
+    if missed > 0 {
+        warnings.push(format!("{missed} processes are missing from the tree"));
+    }
 
     drop(input);
+    let left_running = accounting.active_processes;
     let mut survivors = left_running;
     if let Some(pty) = pty {
         // This flushes the last frame and ends the reader.
         pty.console.close_in_background();
-        shared.drain(&|| shared.readers_done());
+        pump.drain(&mut || interrupts.insisting() || pump.inlets_closed());
         // Programs that share the console end with it, others go on.
         let closed = Instant::now();
-        while survivors > 0 && closed.elapsed() < DRAIN_QUIET {
+        while survivors > 0 && closed.elapsed() < CLOSING {
             std::thread::sleep(Duration::from_millis(5));
             survivors = job.accounting().map_or(0, |a| a.active_processes);
         }
     }
-
-    let handler = shared.handler().take();
-    let output = handler.map_or_else(Default::default, |mut handler| {
-        handler.finish(shared.now_ms());
-        handler.take_output()
-    });
-    let accounting = job.accounting().unwrap_or_default();
-    let processes = collector.finish(wall_ms);
-
-    let missed = (accounting.total_processes as usize).saturating_sub(processes.len());
-    if missed > 0 {
-        warnings.push(format!("{missed} processes are missing from the tree"));
-    }
-    if interrupts == 0 && left_running > 0 {
+    if !interrupted && left_running > 0 {
         // Behave as if lagtree was not there: daemons survive the command.
         let _ = job.set_kill_on_close(false);
-        warnings.push(left_running_warning(left_running, survivors));
+        let mut text = left_running_warning(left_running as usize, output_open);
+        text.push_str(&closed_with_console(left_running, survivors));
+        warnings.push(text);
     }
+    let output = pump.finish(&mut || interrupts.insisting())?;
 
-    let exit_code = if interrupts > 0 && code == STATUS_CONTROL_C_EXIT { 130 } else { code as i32 };
     Ok(RawRunOutcome {
         capture_method: CaptureMethod::Win32JobIocp,
         io_mode: mode,
         wall_ms,
-        exit_code,
-        interrupted: interrupts > 0,
+        exit_code: if interrupted && code == STATUS_CONTROL_C_EXIT { 130 } else { code as i32 },
+        interrupted,
         processes,
         lines: output.lines,
         dropped_lines: output.dropped_lines,
-        total_cpu_ms: Some(accounting.cpu_ms),
+        total_cpu_ms: cpu_ms,
         warnings,
     })
 }
 
-fn left_running_warning(left_running: u32, survivors: u32) -> String {
-    let mut text = format!(
-        "{left_running} background {} still running when the command finished",
-        if left_running == 1 { "process was" } else { "processes were" }
-    );
-    let ended = left_running.saturating_sub(survivors);
-    if ended > 0 {
-        let who = if ended == left_running { String::new() } else { format!("{ended} of them ") };
-        text.push_str(&format!(" and {who}ended when its pseudo console was closed"));
+/// The end of the warning about processes left behind, if closing the pseudo console
+/// ended some of them.
+fn closed_with_console(left_running: u32, survivors: u32) -> String {
+    match left_running.saturating_sub(survivors) {
+        0 => String::new(),
+        1 if left_running == 1 => " and ended when its pseudo console was closed".to_string(),
+        ended if ended == left_running => {
+            " and ended when their pseudo console was closed".to_string()
+        }
+        ended => format!(" and {ended} of them ended when the pseudo console was closed"),
     }
-    text
 }
 
-/// Wait for the command while driving the live status, resizes and interrupts.
+/// Wait for the command while watching its processes and passing on interrupts. Nothing
+/// here may depend on the user's terminal, which can be paused.
 fn wait_for_exit(
-    opts: &RunOptions,
-    process: &OwnedHandle,
+    process: &Arc<OwnedHandle>,
     job: &Job,
-    shared: &Shared,
+    pump: &Pump,
     collector: &Collector,
     pty: Option<&Pty>,
-) {
-    let mut size = terminal_size();
-    let mut insistence = Insistence::default();
+) -> Instant {
+    let exit = process::watch_exit(Arc::clone(process));
+    let mut interrupts = Interrupts::default();
     let mut forwarded = 0;
-    // SAFETY: waiting on an owned process handle.
-    while unsafe { WaitForSingleObject(process.raw(), 50) } == WAIT_TIMEOUT {
-        // Skipped while a reader is stuck in a paused terminal, so that the exit of the
-        // command is noticed in time and Ctrl+C keeps working.
-        if let Some(handler) = shared.try_handler().as_mut().and_then(|h| h.as_mut()) {
-            handler.on_tick(shared.now_ms(), &|| {
-                collector.with_active(|active| label::waiting_on(active))
-            });
-            if let Some(now) = terminal_size().filter(|now| Some(*now) != size) {
-                size = Some(now);
-                let (cols, rows) = now;
-                handler.resize(cols, rows);
-                if let Some(pty) = pty {
-                    pty.console.resize(inner_cols(opts, cols), rows.max(5));
-                }
-            }
+    loop {
+        match exit.recv_timeout(TICK) {
+            Ok(exited_at) => return exited_at,
+            Err(RecvTimeoutError::Disconnected) => return Instant::now(),
+            Err(RecvTimeoutError::Timeout) => {}
         }
-
-        if insistence.update(INTERRUPTS.load(Ordering::SeqCst), Instant::now()) {
+        collector.sample(pump.now_ms());
+        if interrupts.insisting() {
             // SAFETY: the job handle is valid.
             unsafe { TerminateJobObject(job.raw(), STATUS_CONTROL_C_EXIT) };
         }
+        let Some(pty) = pty else { continue };
         let events = EVENTS.load(Ordering::SeqCst);
         if events > forwarded {
             forwarded = events;
-            if let Some(pty) = pty {
-                let _ = console::write_all(&pty.input, b"\x03");
-            }
+            let _ = console::write_all(&pty.input, b"\x03");
+        }
+        if pump.reader_gone(StreamKind::Pty) {
+            // The command and the rest of its tree lose their terminal.
+            pty.console.close_in_background();
         }
     }
 }

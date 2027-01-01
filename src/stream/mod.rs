@@ -53,7 +53,6 @@ pub trait OutputHandler: Send {
 
     /// Nobody reads what lagtree writes for this stream any more, as in
     /// `lagtree -- x | head`. The command should find out, as it would without lagtree.
-    #[allow(dead_code)]
     fn reader_gone(&self, _stream: StreamKind) -> bool {
         false
     }

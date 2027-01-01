@@ -1,7 +1,7 @@
 //! Scans the process tree in the background.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,28 @@ fn lock<S>(tree: &Mutex<Tree<S>>) -> MutexGuard<'_, Tree<S>> {
 fn scan<S: ProcessSource>(tree: &Mutex<Tree<S>>, start: Instant) {
     let mut tree = lock(tree);
     // Taken after waiting for the lock, so that time never goes backwards in the tree.
-    let now_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let now_ms = now_ms(start);
     tree.scan(now_ms);
+}
+
+fn now_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// The processes that the scans have found so far. Does not keep the tree alive: what
+/// comes with it, such as the subreaper flag, has to go before the next run begins.
+pub(super) struct Scanned<S>(Weak<Mutex<Tree<S>>>);
+
+impl<S: ProcessSource> Scanned<S> {
+    /// Returns `None` after the end of the run.
+    pub fn with_active<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Iterator<Item = &ProcessSpan>) -> R,
+    ) -> Option<R> {
+        let tree = self.0.upgrade()?;
+        let result = f(&mut lock(&tree).active());
+        Some(result)
+    }
 }
 
 impl<S: ProcessSource + 'static> Poller<S> {
@@ -41,13 +61,22 @@ impl<S: ProcessSource + 'static> Poller<S> {
         Self { tree, start, stop: Some(stop), thread: Some(thread) }
     }
 
+    /// Shares what the scans find with another thread.
+    pub fn scanned(&self) -> Scanned<S> {
+        Scanned(Arc::downgrade(&self.tree))
+    }
+
+    /// The command has exited: look once more, and count nothing that happens later.
+    pub fn end_run(&self) {
+        let mut tree = lock(&self.tree);
+        let now_ms = now_ms(self.start);
+        tree.scan(now_ms);
+        tree.end_run();
+    }
+
     /// Scan right now.
     pub fn scan(&self) {
         scan(&self.tree, self.start);
-    }
-
-    pub fn with_active<R>(&self, f: impl FnOnce(&mut dyn Iterator<Item = &ProcessSpan>) -> R) -> R {
-        f(&mut lock(&self.tree).active())
     }
 
     /// Number of running processes besides the command itself.

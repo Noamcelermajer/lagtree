@@ -13,7 +13,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::Foundation::{
@@ -38,6 +38,7 @@ use windows_sys::Win32::System::IO::{
 
 use super::handle::{check, OwnedHandle};
 use crate::model::ProcessSpan;
+use crate::platform::cpu_history::CpuHistory;
 
 const JOB_KEY: usize = 1;
 const SHUTDOWN_KEY: usize = 2;
@@ -45,6 +46,8 @@ const MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 const MSG_NEW_PROCESS: u32 = 6;
 const MSG_EXIT_PROCESS: u32 = 7;
 const MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+/// The message about an exit normally arrives within a millisecond.
+const LATE_MESSAGE: Duration = Duration::from_millis(100);
 /// `PROCESSINFOCLASS::ProcessCommandLineInformation`, available since Windows 8.1.
 const PROCESS_COMMAND_LINE_INFORMATION: i32 = 60;
 
@@ -132,6 +135,8 @@ impl Job {
 struct Live {
     index: usize,
     handle: Option<OwnedHandle>,
+    /// Taken out when the process or the measurement ends. Nothing counts after that.
+    cpu: Option<CpuHistory>,
 }
 
 #[derive(Default)]
@@ -141,6 +146,10 @@ struct State {
     /// Processes whose command line was not readable yet.
     unnamed: Vec<(u32, u8)>,
     all_exited: bool,
+    /// The command itself has exited. The rest of the tree is none of its time.
+    over: bool,
+    /// Processes that were started after that.
+    late: usize,
 }
 
 /// Receives job messages on a background thread and maintains the process list.
@@ -165,30 +174,37 @@ impl Collector {
         Self { state, port, thread: Some(thread) }
     }
 
-    pub fn with_active<R>(&self, f: impl FnOnce(&mut dyn Iterator<Item = &ProcessSpan>) -> R) -> R {
-        let st = lock(&self.state);
-        f(&mut st.spans.iter().filter(|s| !s.exited))
+    /// Shares the list of running processes with another thread.
+    pub fn running(&self) -> Running {
+        Running(Arc::clone(&self.state))
     }
 
     pub fn all_exited(&self) -> bool {
         lock(&self.state).all_exited
     }
 
-    /// Stop listening and return all spans. Processes that are still running end at
-    /// `wall_ms` and keep `exited == false`.
-    pub fn finish(mut self, wall_ms: f64) -> Vec<ProcessSpan> {
-        self.stop();
-        let mut st = lock(&self.state);
-        let live = std::mem::take(&mut st.live);
-        for entry in live.into_values() {
-            let span = &mut st.spans[entry.index];
-            span.end_ms = wall_ms.max(span.start_ms);
-            if let Some(h) = &entry.handle {
-                read_counters(h.raw(), span);
-                span.exited = span.exit_code.is_some();
-            }
+    /// Note how much CPU time each running process has used so far.
+    pub fn sample(&self, now_ms: f64) {
+        lock(&self.state).sample(now_ms);
+    }
+
+    /// The command exited at `wall_ms`: what other processes do from now on does not
+    /// count. Normally the message about the exit has done this already, or is about to.
+    /// Messages can get lost, though.
+    pub fn end_run(&self, wall_ms: f64) {
+        let begun = Instant::now();
+        while begun.elapsed() < LATE_MESSAGE && !lock(&self.state).over {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::mem::take(&mut st.spans)
+        lock(&self.state).end_run(wall_ms);
+    }
+
+    /// Stop listening and return all processes the command started until it exited, and
+    /// the number of later ones. Those that are still running end at `wall_ms` and keep
+    /// `exited == false`.
+    pub fn finish(mut self, wall_ms: f64) -> (Vec<ProcessSpan>, usize) {
+        self.stop();
+        lock(&self.state).finish(wall_ms)
     }
 
     fn stop(&mut self) {
@@ -205,6 +221,15 @@ impl Collector {
 impl Drop for Collector {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// The processes that are running right now.
+pub(super) struct Running(Arc<Mutex<State>>);
+
+impl Running {
+    pub fn with<R>(&self, f: impl FnOnce(&mut dyn Iterator<Item = &ProcessSpan>) -> R) -> R {
+        f(&mut lock(&self.0).spans.iter().filter(|s| !s.exited))
     }
 }
 
@@ -240,6 +265,10 @@ fn listen(port: &OwnedHandle, state: &Mutex<State>, start: Instant) {
 impl State {
     fn on_start(&mut self, pid: u32, now_ms: f64) {
         self.all_exited = false;
+        if self.over {
+            self.late += 1;
+            return;
+        }
         // SAFETY: plain call; a null result is handled.
         let handle =
             OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) })
@@ -275,17 +304,51 @@ impl State {
             exit_code: None,
             exited: false,
         });
-        self.live.insert(pid, Live { index, handle });
+        self.live.insert(pid, Live { index, handle, cpu: Some(CpuHistory::new(now_ms)) });
     }
 
     fn on_exit(&mut self, pid: u32, now_ms: f64) {
-        let Some(entry) = self.live.remove(&pid) else { return };
+        let Some(mut entry) = self.live.remove(&pid) else { return };
         let span = &mut self.spans[entry.index];
-        span.end_ms = now_ms;
+        entry.settle(span, now_ms);
+        span.exit_code = entry.raw().and_then(exit_code);
         span.exited = true;
-        if let Some(h) = &entry.handle {
-            read_counters(h.raw(), span);
+        // Messages arrive in order, so whatever is announced later was started later.
+        if entry.index == 0 {
+            self.end_run(now_ms);
         }
+    }
+
+    fn sample(&mut self, now_ms: f64) {
+        for entry in self.live.values_mut() {
+            let used = entry.raw().and_then(cpu_times);
+            if let (Some(history), Some((user, kernel))) = (&mut entry.cpu, used) {
+                history.record(now_ms, user + kernel);
+            }
+        }
+    }
+
+    fn end_run(&mut self, now_ms: f64) {
+        self.over = true;
+        for entry in self.live.values_mut() {
+            entry.settle(&mut self.spans[entry.index], now_ms);
+        }
+    }
+
+    fn finish(&mut self, wall_ms: f64) -> (Vec<ProcessSpan>, usize) {
+        for (_, entry) in self.live.drain() {
+            let span = &mut self.spans[entry.index];
+            span.end_ms = wall_ms;
+            span.exit_code = entry.raw().and_then(exit_code).filter(|&c| c != STILL_ACTIVE);
+            span.exited = span.exit_code.is_some();
+        }
+        let mut spans = std::mem::take(&mut self.spans);
+        for span in &mut spans {
+            // The messages arrive a little later than the event itself.
+            span.start_ms = span.start_ms.min(wall_ms);
+            span.end_ms = span.end_ms.min(wall_ms);
+        }
+        (spans, self.late)
     }
 
     /// The command line is copied into a new process shortly after it is announced.
@@ -301,6 +364,22 @@ impl State {
             }
             !done
         });
+    }
+}
+
+impl Live {
+    fn raw(&self) -> Option<HANDLE> {
+        self.handle.as_ref().map(OwnedHandle::raw)
+    }
+
+    /// Everything about the process that is measured ends now, if it has not already.
+    fn settle(&mut self, span: &mut ProcessSpan, now_ms: f64) {
+        let Some(history) = self.cpu.take() else { return };
+        span.end_ms = now_ms;
+        if let Some(process) = self.raw() {
+            read_counters(process, span);
+        }
+        span.cpu_samples = history.finish(now_ms, span.cpu_total_ms());
     }
 }
 
@@ -371,17 +450,32 @@ fn filetime_ms(t: FILETIME) -> f64 {
     ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 10_000.0
 }
 
-/// Read the accumulated counters of a running or exited process.
-fn read_counters(process: HANDLE, span: &mut ProcessSpan) {
-    // SAFETY: every struct is plain old data, passed with its own size, and only used
-    // if the call reported success.
+/// User and kernel time of a running or exited process.
+fn cpu_times(process: HANDLE) -> Option<(f64, f64)> {
+    // SAFETY: the structs are plain old data and only used if the call succeeds.
     unsafe {
         let mut times: [FILETIME; 4] = std::mem::zeroed();
         let [created, exited, kernel, user] = &mut times;
-        if GetProcessTimes(process, created, exited, kernel, user) != 0 {
-            span.cpu_kernel_ms = filetime_ms(times[2]);
-            span.cpu_user_ms = filetime_ms(times[3]);
-        }
+        let ok = GetProcessTimes(process, created, exited, kernel, user) != 0;
+        ok.then(|| (filetime_ms(times[3]), filetime_ms(times[2])))
+    }
+}
+
+fn exit_code(process: HANDLE) -> Option<i32> {
+    let mut code: u32 = 0;
+    // SAFETY: the pointer refers to a live local.
+    (unsafe { GetExitCodeProcess(process, &mut code) } != 0).then_some(code as i32)
+}
+
+/// Read the accumulated counters of a running or exited process.
+fn read_counters(process: HANDLE, span: &mut ProcessSpan) {
+    if let Some((user, kernel)) = cpu_times(process) {
+        span.cpu_user_ms = user;
+        span.cpu_kernel_ms = kernel;
+    }
+    // SAFETY: every struct is plain old data, passed with its own size, and only used
+    // if the call reported success.
+    unsafe {
         let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         memory.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         if K32GetProcessMemoryInfo(process, &mut memory, memory.cb) != 0 {
@@ -391,11 +485,73 @@ fn read_counters(process: HANDLE, span: &mut ProcessSpan) {
         if GetProcessIoCounters(process, &mut io) != 0 {
             span.io_bytes = io.ReadTransferCount.saturating_add(io.WriteTransferCount);
         }
-        let mut code: u32 = 0;
-        if GetExitCodeProcess(process, &mut code) != 0
-            && (span.exited || code != STILL_ACTIVE as u32)
-        {
-            span.exit_code = Some(code as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    use super::*;
+
+    /// User and kernel time of this test program. Uses at least `ms` more before.
+    fn cpu_after_using(ms: f64) -> f64 {
+        // SAFETY: plain call, the result is always valid.
+        let me = unsafe { GetCurrentProcess() };
+        let own = || cpu_times(me).map(|(user, kernel)| user + kernel).unwrap();
+        let enough = own() + ms;
+        while own() < enough {}
+        own()
+    }
+
+    /// The command and one more process, which is really this test program.
+    fn command_and_me() -> (State, u32) {
+        let mut state = State::default();
+        // Nothing can be found out about a process with this number.
+        let gone = u32::MAX - 3;
+        state.on_start(gone, 0.0);
+        state.on_start(std::process::id(), 0.0);
+        (state, gone)
+    }
+
+    #[test]
+    fn nothing_counts_after_the_command_exited() {
+        let (mut state, command) = command_and_me();
+        let used_before = cpu_after_using(50.0);
+        state.on_exit(command, 100.0);
+        let used = cpu_after_using(0.0);
+        cpu_after_using(100.0);
+        state.sample(3_000.0);
+        state.on_start(u32::MAX - 7, 3_000.0);
+        let (spans, late) = state.finish(99.0);
+        assert_eq!((spans.len(), late), (2, 1));
+        let counted = spans[1].cpu_total_ms();
+        assert!((used_before..=used).contains(&counted), "{used_before} {counted} {used}");
+        assert!(!spans[1].exited && spans[1].end_ms == 99.0 && spans[0].end_ms == 99.0);
+    }
+
+    #[test]
+    fn a_process_may_end_shortly_after_the_command() {
+        let (mut state, command) = command_and_me();
+        state.on_exit(command, 100.0);
+        state.on_exit(std::process::id(), 110.0);
+        let (spans, _) = state.finish(100.0);
+        assert!(spans[1].exited && spans[1].end_ms == 100.0);
+    }
+
+    #[test]
+    fn cpu_time_is_sampled() {
+        let (mut state, _) = command_and_me();
+        // All of it within the first 1000 ms, as far as the samples can tell.
+        let used = cpu_after_using(200.0);
+        state.sample(1_000.0);
+        for i in 2..1_000 {
+            state.sample(f64::from(i) * 1_000.0);
         }
+        state.end_run(1e6);
+        let (spans, _) = state.finish(1e6);
+        let first = spans[1].cpu_samples[0];
+        assert!(first.0 < 1e6 && first.1 >= used - 1.0, "{:?}", spans[1].cpu_samples);
+        assert!(spans[0].cpu_samples.is_empty());
     }
 }

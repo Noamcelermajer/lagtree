@@ -22,33 +22,28 @@ use macos as system;
 use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::thread::JoinHandle;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use self::command::Target;
-use self::poll::{StopSignal, Stopper};
-use self::poller::Poller;
-use self::pty::{InputForwarder, Pty};
-use self::signals::SignalGuard;
+use self::poll::StopSignal;
+use self::poller::{Poller, Scanned};
+use self::pty::{InputForwarder, Master, Pty};
+use self::signals::{Interrupts, SignalGuard};
 use self::system::System;
 use self::tree::{RootExit, Tree};
-use super::interrupts::Insistence;
+use super::left_running_warning;
+use super::pump::{Host, Inlet, Pump, TICK};
 use crate::label;
 use crate::model::{IoMode, ProcessSpan, RawRunOutcome, RunOptions, StreamKind};
 use crate::stream::{inner_cols, make_handler, OutputHandler};
 
-/// How often the live status, the terminal size and signals are looked after.
-const TICK: Duration = Duration::from_millis(50);
-/// After the command exited, wait this long for more output from what it left behind.
-const DRAIN_QUIET: Duration = Duration::from_millis(250);
-const DRAIN_MAX: Duration = Duration::from_secs(3);
-/// Pipes and terminals hold less than this, unless an administrator allows more.
-const MAX_IN_FLIGHT: usize = 1024 * 1024;
 /// A command that ran this long was sampled, unless the system forbids it.
 const SURELY_SAMPLED_MS: f64 = 500.0;
+/// The kernel takes the terminal away from the command's session while the command is
+/// still exiting, so what dies of that can be gone this long before the exit.
+const HANG_UP_MS: f64 = 50.0;
 
 /// Signal handlers, the subreaper flag and the search for orphans concern the whole
 /// process, so there can only be one run at a time.
@@ -60,13 +55,20 @@ pub(crate) fn terminal_size() -> Option<(u16, u16)> {
 }
 
 pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
+    run_with(opts, |mode| make_handler(opts, mode))
+}
+
+/// `handler` is told the I/O mode that is actually used.
+fn run_with(
+    opts: &RunOptions,
+    handler: impl FnOnce(IoMode) -> Box<dyn OutputHandler>,
+) -> io::Result<RawRunOutcome> {
     let _one_run = ONE_RUN.lock().unwrap_or_else(|e| e.into_inner());
     let mut target = Target::resolve(&opts.command)?;
     let mut warnings = Vec::new();
     let mut pty = open_pty(opts, &mut warnings);
     let io_mode = if pty.is_some() { IoMode::Pty } else { IoMode::Pipe };
-    let handler = Mutex::new(make_handler(opts, io_mode));
-    let mut readers = Readers::prepare()?;
+    let (stopper, stop) = poll::stop_pair()?;
     let mut system = System::prepare();
     let _signals = SignalGuard::install();
 
@@ -75,43 +77,33 @@ pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
     system.set_root(started.pid, start, pty.is_some());
     let program = target.program.to_string_lossy();
     let tree = Tree::new(system, started.pid, std::process::id(), &program, &target.args);
-    let shared = Arc::new(Shared {
-        handler,
-        start,
-        open_readers: AtomicUsize::new(started.outputs.len()),
-        last_output: AtomicU64::new(0),
-    });
-    let mut run = Running {
-        opts,
-        pid: started.pid as libc::pid_t,
-        pty,
-        shared: Arc::clone(&shared),
-        poller: Poller::start(tree, start),
+    let poller = Poller::start(tree, start);
+    let display = Display {
+        opts: opts.clone(),
+        scanned: poller.scanned(),
+        master: pty.as_ref().map(Pty::master),
+        stop: stop.clone(),
     };
-    let exit = watch_exit(run.pid);
+    let pump = Pump::start(start, handler(io_mode), display);
     for (stream, from) in started.outputs {
-        readers.start(&shared, from, stream, run.pty.as_ref().map(Pty::input));
+        spawn_reader(pump.inlet(stream), from, stop.clone());
     }
-    let input = match &run.pty {
+    let input = match &pty {
         Some(pty) if !opts.null_stdin => InputForwarder::start(pty, opts),
         _ => None,
     };
+    let mut run = Running { pid: started.pid as libc::pid_t, pty, input, poller };
 
-    let (exited_at, killed) = run.wait_for_exit(&exit);
+    let (exited_at, killed) = run.wait_for_exit(&pump);
+    // Everything that is reported ends here, whatever goes on in the background.
     let wall_ms = exited_at.duration_since(start).as_secs_f64() * 1000.0;
-    let interrupts = signals::interrupts();
-    if let Some(pty) = &mut run.pty {
-        pty.close_slave();
-    }
-    run.drain(killed);
-
-    drop(input);
-    readers.stop();
-    let output = {
-        let mut handler = shared.handler();
-        handler.finish(shared.now_ms());
-        handler.take_output()
-    };
+    run.poller.end_run();
+    let interrupted = signals::interrupts() > 0;
+    let mut interrupts = Interrupts::from_now_on();
+    run.drain(&pump, killed, &mut interrupts);
+    let output_open = !pump.inlets_closed();
+    // Ends the readers.
+    drop(stopper);
 
     if let Some(interval) = run.poller.stop() {
         warnings.push(format!(
@@ -129,21 +121,25 @@ pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
     let left_running = run.poller.left_running();
     if left_running > 0 {
         // Behave as if lagtree was not there: daemons survive the command.
-        warnings.push(format!(
-            "{left_running} background {} still running when the command finished",
-            if left_running == 1 { "process was" } else { "processes were" }
-        ));
+        warnings.push(left_running_warning(left_running, output_open));
     }
     // Only now, because until it is collected nobody else can get its PID.
     let exit = collect_exit(run.pid)?;
     let processes = run.poller.finish(wall_ms, &exit);
+    if io_mode == IoMode::Pty && !interrupted && !pump.reader_gone(StreamKind::Pty) {
+        warnings.extend(hung_up_warning(&processes, wall_ms));
+    }
+    let output = pump.finish(&mut || interrupts.insisting())?;
+    // Until now, because the user's terminal may still be asked something by the output,
+    // and would show its answers if they were not read.
+    drop(run.input);
 
     Ok(RawRunOutcome {
         capture_method: system::CAPTURE_METHOD,
         io_mode,
         wall_ms,
         exit_code: exit.code,
-        interrupted: interrupts > 0,
+        interrupted,
         total_cpu_ms: total_cpu_ms(&exit, &processes),
         processes,
         lines: output.lines,
@@ -152,11 +148,17 @@ pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
     })
 }
 
+/// Size of the pseudo terminal inside a terminal of the given size.
+fn pty_size(opts: &RunOptions, (cols, rows): (u16, u16)) -> (u16, u16) {
+    (inner_cols(opts, cols), rows.max(5))
+}
+
 fn open_pty(opts: &RunOptions, warnings: &mut Vec<String>) -> Option<Pty> {
     if opts.mode == IoMode::Pipe {
         return None;
     }
-    Pty::open(inner_cols(opts, opts.term_cols), opts.term_rows.max(5))
+    let (cols, rows) = pty_size(opts, (opts.term_cols, opts.term_rows));
+    Pty::open(cols, rows)
         .map_err(|e| {
             warnings.push(format!("no pseudo terminal available ({e}), used pipes instead"));
         })
@@ -174,116 +176,65 @@ fn total_cpu_ms(exit: &RootExit, processes: &[ProcessSpan]) -> Option<f64> {
     (accounted > sampled).then_some(accounted)
 }
 
-/// State shared between the reader threads and the main loop.
-struct Shared {
-    handler: Mutex<Box<dyn OutputHandler>>,
-    start: Instant,
-    open_readers: AtomicUsize,
-    /// Milliseconds since `start` of the last output.
-    last_output: AtomicU64,
-}
-
-impl Shared {
-    fn now_ms(&self) -> f64 {
-        self.start.elapsed().as_secs_f64() * 1000.0
-    }
-
-    fn handler(&self) -> MutexGuard<'_, Box<dyn OutputHandler>> {
-        self.handler.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The handler, unless a reader is using it. That can take as long as nobody accepts
-    /// lagtree's own output.
-    fn idle_handler(&self) -> Option<MutexGuard<'_, Box<dyn OutputHandler>>> {
-        match self.handler.try_lock() {
-            Ok(handler) => Some(handler),
-            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    fn readers_done(&self) -> bool {
-        self.open_readers.load(Ordering::SeqCst) == 0
-    }
-
-    fn silent_ms(&self) -> f64 {
-        self.now_ms() - self.last_output.load(Ordering::SeqCst) as f64
-    }
-}
-
-/// Threads that hand the command's output to the handler.
-struct Readers {
-    stopper: Stopper,
+/// What the display thread gets to see.
+struct Display {
+    opts: RunOptions,
+    scanned: Scanned<System>,
+    master: Option<Master>,
     stop: StopSignal,
-    threads: Vec<JoinHandle<()>>,
 }
 
-impl Readers {
-    fn prepare() -> io::Result<Self> {
-        let (stopper, stop) = poll::stop_pair()?;
-        Ok(Self { stopper, stop, threads: Vec::new() })
+impl Host for Display {
+    fn waiting_on(&self) -> String {
+        self.scanned.with_active(|active| label::waiting_on(active)).unwrap_or_default()
     }
 
-    fn start(
-        &mut self,
-        shared: &Arc<Shared>,
-        from: File,
-        stream: StreamKind,
-        replies_to: Option<Arc<File>>,
-    ) {
-        let (shared, stop) = (Arc::clone(shared), self.stop.clone());
-        self.threads.push(std::thread::spawn(move || {
-            let deliver = |bytes: &[u8]| {
-                let now = shared.now_ms();
-                shared.last_output.store(now as u64, Ordering::SeqCst);
-                let mut handler = shared.handler();
-                handler.on_bytes(stream, now, bytes);
-                let replies = handler.take_replies();
-                drop(handler);
-                if let Some(master) = &replies_to {
-                    pty::send_replies(master, &replies, &stop);
-                }
-            };
-            let mut buf = vec![0u8; 64 * 1024];
-            while let Some(len) = poll::read_some(&from, &mut buf, &stop) {
-                deliver(&buf[..len]);
-            }
-            // If showing the output takes long, its end is still waiting here when the
-            // command is gone. A process left running may add to it forever.
-            let mut in_flight = MAX_IN_FLIGHT;
-            while in_flight > 0 {
-                let Some(len) = poll::read_available(&from, &mut buf, &stop) else { break };
-                deliver(&buf[..len]);
-                in_flight = in_flight.saturating_sub(len);
-            }
-            shared.open_readers.fetch_sub(1, Ordering::SeqCst);
-        }));
+    fn terminal_size(&self) -> Option<(u16, u16)> {
+        terminal_size()
     }
 
-    /// End the wait for more output. Nothing reaches the handler after this.
-    fn stop(self) {
-        drop(self.stopper);
-        for thread in self.threads {
-            let _ = thread.join();
+    fn resize(&self, cols: u16, rows: u16) {
+        if let Some(master) = &self.master {
+            let (cols, rows) = pty_size(&self.opts, (cols, rows));
+            master.resize(cols, rows);
         }
     }
+
+    fn reply(&self, bytes: &[u8]) {
+        if let Some(master) = &self.master {
+            master.reply(bytes, &self.stop);
+        }
+    }
+}
+
+/// Ends at the end of the output, when nobody wants more of it, or when asked to stop.
+/// The descriptor is closed then.
+fn spawn_reader(inlet: Inlet, from: File, stop: StopSignal) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        while let Some(len) = poll::read_some(&from, &mut buf, &stop) {
+            if !inlet.push(&buf[..len]) {
+                break;
+            }
+        }
+    });
 }
 
 /// The command while it runs, and until its exit status is collected.
-struct Running<'a> {
-    opts: &'a RunOptions,
+struct Running {
     pid: libc::pid_t,
     pty: Option<Pty>,
-    shared: Arc<Shared>,
+    input: Option<InputForwarder>,
     poller: Poller<System>,
 }
 
-impl Running<'_> {
-    /// Wait for the command while driving the live status, resizes and interrupts.
-    /// Returns when it exited and whether the user insisted on that.
-    fn wait_for_exit(&self, exit: &Receiver<Instant>) -> (Instant, bool) {
-        let mut size = terminal_size();
-        let mut insistence = Insistence::default();
+impl Running {
+    /// Wait for the command while passing on signals. Returns when it exited and whether
+    /// the user insisted on that. Nothing here may depend on the user's terminal, which
+    /// can be paused.
+    fn wait_for_exit(&mut self, pump: &Pump) -> (Instant, bool) {
+        let exit = watch_exit(self.pid);
+        let mut interrupts = Interrupts::default();
         let mut killed = false;
         loop {
             match exit.recv_timeout(TICK) {
@@ -293,26 +244,21 @@ impl Running<'_> {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             self.forward_signals();
-            killed = insistence.update(signals::interrupts(), Instant::now());
+            killed = interrupts.insisting();
             if killed {
                 self.kill_tree();
             }
-            // Signals have to get through even if the output is stuck, so never wait here.
-            let Some(mut handler) = self.shared.idle_handler() else { continue };
-            handler.on_tick(self.shared.now_ms(), &|| {
-                self.poller.with_active(|active| label::waiting_on(active))
-            });
-            if let Some(now) = terminal_size().filter(|now| Some(*now) != size) {
-                size = Some(now);
-                self.resize(&mut **handler, now);
+            if pump.reader_gone(StreamKind::Pty) {
+                // The reader has let go of the terminal, and now everybody else does.
+                self.input = None;
+                self.close_terminal();
             }
         }
     }
 
-    fn resize(&self, handler: &mut dyn OutputHandler, (cols, rows): (u16, u16)) {
-        handler.resize(cols, rows);
-        if let Some(pty) = &self.pty {
-            pty.resize(inner_cols(self.opts, cols), rows.max(5));
+    fn close_terminal(&mut self) {
+        if let Some(pty) = &mut self.pty {
+            pty.close();
         }
     }
 
@@ -343,29 +289,35 @@ impl Running<'_> {
 
     /// Collect what is still in flight after the command exited. Something it left
     /// running may hold the output open for as long as it lives, so this is bounded.
-    fn drain(&self, killing: bool) {
-        let exited_at = Instant::now();
-        let interrupts = signals::interrupts();
-        loop {
+    fn drain(&mut self, pump: &Pump, killing: bool, interrupts: &mut Interrupts) {
+        self.close_terminal();
+        pump.drain(&mut || {
             if killing {
                 self.kill_tree();
             }
-            if self.shared.readers_done() {
-                self.poller.scan();
-                if self.poller.left_running() == 0 {
-                    return;
-                }
-            }
-            let waited = exited_at.elapsed();
-            let quiet = !killing
-                && waited > DRAIN_QUIET
-                && self.shared.silent_ms() > DRAIN_QUIET.as_secs_f64() * 1000.0;
-            if quiet || waited > DRAIN_MAX || signals::interrupts() > interrupts {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
+            interrupts.insisting() || (pump.inlets_closed() && self.nothing_runs())
+        });
     }
+
+    fn nothing_runs(&self) -> bool {
+        self.poller.scan();
+        self.poller.left_running() == 0
+    }
+}
+
+/// Processes that lost their terminal because the command, which led its session, exited.
+/// Only Linux tells how they ended.
+fn hung_up_warning(processes: &[ProcessSpan], wall_ms: f64) -> Option<String> {
+    let hung_up = |p: &&ProcessSpan| {
+        p.end_ms > wall_ms - HANG_UP_MS && p.exit_code == Some(128 + libc::SIGHUP)
+    };
+    // The first one is the command itself.
+    let (noun, pronoun) = match processes.iter().skip(1).filter(hung_up).count() {
+        0 => return None,
+        1 => ("1 background process".to_string(), "it"),
+        n => (format!("{n} background processes"), "them"),
+    };
+    Some(format!("{noun} ended together with the command's terminal, --pipe keeps {pronoun} alive"))
 }
 
 /// Send a signal to a process, or to a process group if `target` is negative.
@@ -383,18 +335,29 @@ fn watch_exit(pid: libc::pid_t) -> Receiver<Instant> {
     std::thread::spawn(move || loop {
         let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
         let options = libc::WEXITED | libc::WNOWAIT;
-        // SAFETY: `info` is writable, its content is not used.
-        let result =
-            unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(), options) };
-        if result == 0 {
-            let _ = sender.send(Instant::now());
+        // SAFETY: `info` is writable, and valid even if it is only zeroed.
+        let (result, info) = unsafe {
+            let result = libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(), options);
+            (result, info.assume_init())
+        };
+        let now = Instant::now();
+        if result == 0 && !only_paused(info.si_code) {
+            let _ = sender.send(now);
             return;
         }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+        if result == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             return;
         }
     });
     receiver
+}
+
+/// macOS was seen to report a child that is merely stopped, although only exits were asked
+/// for (golang/go#19314).
+fn only_paused(si_code: libc::c_int) -> bool {
+    matches!(si_code, libc::CLD_STOPPED | libc::CLD_CONTINUED | libc::CLD_TRAPPED)
 }
 
 fn collect_exit(pid: libc::pid_t) -> io::Result<RootExit> {

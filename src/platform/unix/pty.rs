@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -60,7 +60,7 @@ fn apply(terminal: BorrowedFd<'_>, settings: &libc::termios) -> io::Result<()> {
 /// process group. Daemons that detach properly are not affected, and neither is anything
 /// in pipe mode.
 pub(super) struct Pty {
-    master: Arc<File>,
+    master: Master,
     slave: Option<OwnedFd>,
     takes_keys: bool,
     /// The size it was opened with.
@@ -101,7 +101,7 @@ impl Pty {
             modes.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
         }
         apply(slave.as_fd(), &modes)?;
-        let master = Arc::new(master.into());
+        let master = Master(Arc::new(Mutex::new(Some(Arc::new(master.into())))));
         Ok(Self { master, slave: Some(slave), takes_keys, size: (cols, rows) })
     }
 
@@ -123,28 +123,58 @@ impl Pty {
         Ok(slave.try_clone()?.into())
     }
 
-    /// Let the output end once nothing the command started holds the slave anymore.
-    ///
-    /// Not before the command has exited: it may close all its descriptors and come back
-    /// through `/dev/tty` later. Not before the output is being read either, because the
-    /// last close on macOS throws away what nobody reads within a moment.
-    pub fn close_slave(&mut self) {
-        self.slave = None;
-    }
-
+    /// A descriptor of its own for the thread that reads the output.
     pub fn reader(&self) -> io::Result<File> {
-        self.master.try_clone()
+        self.master.file().ok_or(io::ErrorKind::NotConnected)?.try_clone()
     }
 
-    /// Where the command's terminal input goes.
-    pub fn input(&self) -> Arc<File> {
-        Arc::clone(&self.master)
+    /// What the command reads from the terminal, and the size it has.
+    pub fn master(&self) -> Master {
+        self.master.clone()
+    }
+
+    /// Let go of the terminal. Its output ends once nothing the command started holds it
+    /// anymore. Without a reader, the command loses it now, as if its window was closed.
+    ///
+    /// Otherwise not before the command has exited: it may close all its descriptors and
+    /// come back through `/dev/tty` later. Not before the output is being read either,
+    /// because the last close on macOS throws away what nobody reads within a moment.
+    pub fn close(&mut self) {
+        *self.master.lock() = None;
+        if let Some(slave) = self.slave.take() {
+            // macOS waits for the reader in here, which may be waiting for the user.
+            std::thread::spawn(move || drop(slave));
+        }
+    }
+}
+
+/// The side of the terminal that lagtree keeps, for use by several threads. There is
+/// nothing behind it anymore once the terminal was closed.
+#[derive(Clone)]
+pub(super) struct Master(Arc<Mutex<Option<Arc<File>>>>);
+
+impl Master {
+    fn lock(&self) -> MutexGuard<'_, Option<Arc<File>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn file(&self) -> Option<Arc<File>> {
+        self.lock().clone()
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
+        let Some(master) = self.file() else { return };
         let size = window(cols, rows);
         // SAFETY: reads the struct. The kernel notifies the command with SIGWINCH.
-        unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
+        unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
+    }
+
+    /// Deliver answers to terminal queries. A command that does not read its input must
+    /// not keep its own output from being shown, so they are dropped after a moment.
+    pub fn reply(&self, bytes: &[u8], stop: &StopSignal) {
+        if let Some(master) = self.file() {
+            let _ = poll::write_all(&master, bytes, stop, Some(REPLY_PATIENCE));
+        }
     }
 }
 
@@ -160,12 +190,6 @@ fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
         check(flags)?;
         check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK))
     }
-}
-
-/// Deliver answers to terminal queries. A command that does not read its input must not
-/// keep its own output from being read, so they are dropped after a moment.
-pub(super) fn send_replies(master: &File, replies: &[u8], stop: &StopSignal) {
-    let _ = poll::write_all(master, replies, stop, Some(REPLY_PATIENCE));
 }
 
 /// Whether live output goes to a terminal.
@@ -258,8 +282,9 @@ impl InputForwarder {
         let (stopper, stop) = poll::stop_pair().ok()?;
         let raw_mode = RawMode::enable(opts)?;
         let keys = raw_mode.terminal.try_clone().ok()?;
-        let master = pty.input();
-        let thread = std::thread::spawn(move || forward_keys(&keys, &master, &stop));
+        let usual = interrupt_key(&raw_mode.previous);
+        let master = pty.master();
+        let thread = std::thread::spawn(move || forward_keys(&keys, &master, usual, &stop));
         Some(Self { stopper: Some(stopper), thread: Some(thread), _raw_mode: raw_mode })
     }
 }
@@ -273,25 +298,29 @@ impl Drop for InputForwarder {
     }
 }
 
-fn forward_keys(keys: &File, master: &File, stop: &StopSignal) {
+/// `usual` is the key that interrupts when there is no command to decide about that.
+fn forward_keys(keys: &File, master: &Master, usual: Option<u8>, stop: &StopSignal) {
     let mut buf = [0u8; 4096];
     while let Some(len) = poll::read_some(keys, &mut buf, stop) {
         let typed = &buf[..len];
-        if let Some(key) = interrupt_key(master) {
-            for _ in typed.iter().filter(|&&b| b == key) {
-                signals::count_interrupt();
-            }
+        let master = master.file();
+        let key = match &master {
+            Some(master) => settings(master.as_fd()).ok().as_ref().and_then(interrupt_key),
+            None => usual,
+        };
+        for _ in typed.iter().filter(|&&b| Some(b) == key) {
+            signals::count_interrupt();
         }
-        if poll::write_all(master, typed, stop, None).is_err() {
-            return;
+        if let Some(master) = master {
+            // Keys still have to be counted if the command does not take them anymore.
+            let _ = poll::write_all(&master, typed, stop, None);
         }
     }
 }
 
 /// The key that currently interrupts the command, normally Ctrl+C. Editors and the like
 /// turn this off and treat it as any other key.
-fn interrupt_key(master: &File) -> Option<u8> {
-    let modes = settings(master.as_fd()).ok()?;
+fn interrupt_key(modes: &libc::termios) -> Option<u8> {
     let key = modes.c_cc[libc::VINTR];
     (modes.c_lflag & libc::ISIG != 0 && key != libc::_POSIX_VDISABLE).then_some(key)
 }
@@ -301,6 +330,7 @@ mod tests {
     use super::super::tests::no_other_run;
     use super::*;
     use std::io::Write;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn size_and_modes() {
@@ -314,7 +344,7 @@ mod tests {
             (size.ws_col, size.ws_row)
         };
         assert_eq!(size_of(slave.as_fd()), (91, 17));
-        pty.resize(120, 40);
+        pty.master.resize(120, 40);
         assert_eq!(size_of(slave.as_fd()), (120, 40));
         assert_eq!(settings(slave.as_fd()).unwrap().c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
     }
@@ -323,7 +353,8 @@ mod tests {
     fn descriptors_are_not_inherited() {
         let _quiet = no_other_run();
         let pty = Pty::open(80, 24).unwrap();
-        for fd in [pty.master.as_raw_fd(), pty.slave.as_ref().unwrap().as_raw_fd()] {
+        for fd in [pty.master.file().unwrap().as_raw_fd(), pty.slave.as_ref().unwrap().as_raw_fd()]
+        {
             // SAFETY: plain query.
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
@@ -346,22 +377,36 @@ mod tests {
         let mut slave = File::from(pty.slave.as_ref().unwrap().try_clone().unwrap());
         slave.write_all(b"one\ntwo\n").unwrap();
         drop(slave);
-        pty.close_slave();
+        pty.close();
         assert_eq!(output.join().unwrap(), b"one\r\ntwo\r\n");
+    }
+
+    /// Returns how often Ctrl+C was counted after it was typed `times` times.
+    fn count_typed(master: &Master, usual: Option<u8>, times: usize) -> u32 {
+        let before = signals::interrupts();
+        let (_stopper, stop) = poll::stop_pair().unwrap();
+        let (mut user, keys) = UnixStream::pair().unwrap();
+        user.write_all(&vec![3; times]).unwrap();
+        drop(user);
+        forward_keys(&File::from(OwnedFd::from(keys)), master, usual, &stop);
+        signals::interrupts() - before
     }
 
     #[test]
     fn interrupt_key_follows_the_modes() {
         let _quiet = no_other_run();
-        let pty = Pty::open(80, 24).unwrap();
+        let mut pty = Pty::open(80, 24).unwrap();
         let slave = pty.slave.as_ref().unwrap();
         let mut modes = settings(slave.as_fd()).unwrap();
         modes.c_lflag |= libc::ISIG;
         modes.c_cc[libc::VINTR] = 3;
         apply(slave.as_fd(), &modes).unwrap();
-        assert_eq!(interrupt_key(&pty.master), Some(3));
+        assert_eq!(count_typed(&pty.master, Some(3), 2), 2);
         modes.c_lflag &= !libc::ISIG;
         apply(slave.as_fd(), &modes).unwrap();
-        assert_eq!(interrupt_key(&pty.master), None);
+        assert_eq!(count_typed(&pty.master, Some(3), 2), 0);
+        // The command is gone, so its modes do not matter anymore.
+        pty.close();
+        assert_eq!(count_typed(&pty.master, Some(3), 2), 2);
     }
 }

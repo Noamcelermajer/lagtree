@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use super::parse::{join_command_line, process_name};
 use crate::model::ProcessSpan;
+use crate::platform::cpu_history::CpuHistory;
 
 /// Index of the command itself in `Tree::spans`.
 const ROOT: usize = 0;
@@ -16,6 +17,8 @@ const DESCRIBE_RETRIES: u8 = 20;
 /// A program seen less often than this may still have been loading every time. Its memory
 /// use at that point says nothing about its peak.
 const SAMPLES_TO_TRUST: u32 = 3;
+/// How often the CPU time of a process is noted down.
+const CPU_PERIOD_MS: f64 = 50.0;
 
 /// The state of one process at one moment.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -125,10 +128,43 @@ impl Entry {
     }
 }
 
+/// How the CPU time of a process grew.
+struct Growth {
+    history: CpuHistory,
+    noted_ms: f64,
+}
+
+impl Growth {
+    fn new(start_ms: f64) -> Self {
+        Self { history: CpuHistory::new(start_ms), noted_ms: start_ms }
+    }
+
+    fn note(&mut self, now_ms: f64, cpu_ms: f64) {
+        if now_ms - self.noted_ms >= CPU_PERIOD_MS {
+            self.noted_ms = now_ms;
+            self.history.record(now_ms, cpu_ms);
+        }
+    }
+
+    fn finish(self, end_ms: f64, cpu_ms: f64) -> Vec<(f64, f64)> {
+        let mut samples = self.history.finish(end_ms, cpu_ms);
+        // The last scan may have been a moment after the command exited.
+        let end_ms = (end_ms * 10.0).round() / 10.0;
+        for (ms, _) in &mut samples {
+            *ms = ms.min(end_ms);
+        }
+        samples
+    }
+}
+
 pub(super) struct Tree<S> {
     source: S,
     /// In order of discovery, so parents come before their children.
     spans: Vec<ProcessSpan>,
+    /// One for each span.
+    growth: Vec<Growth>,
+    /// Number of spans when the command exited. Later ones are only followed.
+    counted: Option<usize>,
     live: HashMap<u32, Entry>,
     root_sampled: bool,
 }
@@ -156,7 +192,14 @@ impl<S: ProcessSource> Tree<S> {
             exited: false,
         };
         let live = HashMap::from([(root_pid, Entry::new(ROOT))]);
-        Self { source, spans: vec![root], live, root_sampled: false }
+        Self {
+            source,
+            spans: vec![root],
+            growth: vec![Growth::new(0.0)],
+            counted: None,
+            live,
+            root_sampled: false,
+        }
     }
 
     /// Bring the tree up to date.
@@ -208,6 +251,26 @@ impl<S: ProcessSource> Tree<S> {
 
     /// Apply a new sample. Returns whether the process still exists afterwards.
     fn update(&mut self, pid: u32, entry: &mut Entry, sample: Sample, now_ms: f64) -> bool {
+        if self.counted.is_none() {
+            self.measure(pid, entry, &sample, now_ms);
+        }
+        if sample.exited {
+            let span = &mut self.spans[entry.index];
+            mark_exited(span, now_ms);
+            span.exit_code = span.exit_code.or(sample.exit_code);
+            // The root is collected by the caller, who needs its status.
+            if entry.index != ROOT {
+                if let Some(code) = self.source.reap(pid, &sample) {
+                    span.exit_code = Some(code);
+                    return false;
+                }
+            }
+        }
+        entry.last = Some(sample);
+        true
+    }
+
+    fn measure(&mut self, pid: u32, entry: &mut Entry, sample: &Sample, now_ms: f64) {
         let span = &mut self.spans[entry.index];
         self.root_sampled |= entry.index == ROOT;
 
@@ -239,20 +302,9 @@ impl<S: ProcessSource> Tree<S> {
             entry.io_reaped += std::mem::take(&mut entry.io_unconfirmed);
             span.io_bytes = raw.saturating_sub(entry.io_reaped);
         }
-
-        if sample.exited {
-            mark_exited(span, now_ms);
-            span.exit_code = span.exit_code.or(sample.exit_code);
-            // The root is collected by the caller, who needs its status.
-            if entry.index != ROOT {
-                if let Some(code) = self.source.reap(pid, &sample) {
-                    span.exit_code = Some(code);
-                    return false;
-                }
-            }
+        if !sample.exited {
+            self.growth[entry.index].note(now_ms, span.cpu_total_ms());
         }
-        entry.last = Some(sample);
-        true
     }
 
     /// Look for new processes below every known one.
@@ -315,6 +367,7 @@ impl<S: ProcessSource> Tree<S> {
             exit_code: None,
             exited: false,
         });
+        self.growth.push(Growth::new(start_ms));
         let mut entry = Entry::new(index);
         if self.update(pid, &mut entry, sample, now_ms) {
             self.live.insert(pid, entry);
@@ -349,12 +402,19 @@ impl<S: ProcessSource> Tree<S> {
         pids
     }
 
-    /// Close and return all spans at the end of the run. Processes that are still running
-    /// keep `exited == false`.
+    /// The command has exited. The rest of the tree is still followed, but what it uses
+    /// or starts from now on does not count.
+    pub fn end_run(&mut self) {
+        self.counted = Some(self.spans.len());
+    }
+
+    /// Close and return the spans of all processes that were started until the command
+    /// exited. Those that are still running keep `exited == false`.
     pub fn finish(&mut self, wall_ms: f64, exit: &RootExit) -> Vec<ProcessSpan> {
+        self.spans.truncate(self.counted.unwrap_or(usize::MAX));
         for span in &mut self.spans {
-            // Scans go on for a moment after the command exited. What they find happened at
-            // the end of the measurement or later, and is not shown beyond it.
+            // The exit is noticed a little later than it happened, and processes may end
+            // while the rest of the output is collected.
             span.start_ms = span.start_ms.min(wall_ms);
             if !span.exited || span.end_ms > wall_ms {
                 span.end_ms = wall_ms;
@@ -376,6 +436,9 @@ impl<S: ProcessSource> Tree<S> {
         }
         if root.peak_rss_bytes == 0 || (alone && !knows_peak) {
             root.peak_rss_bytes = root.peak_rss_bytes.max(exit.peak_rss_bytes);
+        }
+        for (span, growth) in self.spans.iter_mut().zip(self.growth.drain(..)) {
+            span.cpu_samples = growth.finish(span.end_ms, span.cpu_total_ms());
         }
         self.live.clear();
         std::mem::take(&mut self.spans)
@@ -590,6 +653,66 @@ mod tests {
         let spans = t.finish(10.0, &exit());
         let times: Vec<_> = spans.iter().map(|s| (s.start_ms, s.end_ms, s.exited)).collect();
         assert_eq!(times, [(0.0, 10.0, true), (5.0, 10.0, true), (10.0, 10.0, false)]);
+    }
+
+    #[test]
+    fn nothing_counts_after_the_command_exited() {
+        let mut t = tree();
+        t.source.start(200, ROOT_PID, "/bin/server", 2);
+        t.source.start(201, ROOT_PID, "/bin/tail", 3);
+        t.source.get(200).cpu_user_ms = 40.0;
+        t.scan(100.0);
+        t.end_run();
+        let before = t.spans.clone();
+
+        let s = t.source.get(200);
+        (s.cpu_user_ms, s.cpu_kernel_ms, s.rss_bytes, s.io_bytes) = (900.0, 9.0, 999, Some(70));
+        s.image = Some(77);
+        t.source.start(300, 200, "/bin/worker", 4);
+        t.source.get(201).exited = true;
+        t.scan(3_000.0);
+        // Still followed, because insisting has to end them too.
+        assert_eq!(t.left_running(), 2);
+        assert!(t.running_pids().contains(&300));
+
+        let spans = t.finish(99.0, &exit());
+        assert_eq!(spans.len(), 3);
+        assert_eq!((spans[1].exited, spans[1].end_ms), (false, 99.0));
+        assert_eq!((spans[2].exited, spans[2].end_ms), (true, 99.0));
+        let counters = |s: &ProcessSpan| {
+            (s.command_line.clone(), s.cpu_total_ms(), s.peak_rss_bytes, s.io_bytes)
+        };
+        assert_eq!(counters(&spans[1]), counters(&before[1]));
+        assert!(spans[1].cpu_samples.iter().all(|s| s.0 <= 99.0 && s.1 <= 40.0));
+    }
+
+    #[test]
+    fn cpu_time_is_sampled_now_and_then() {
+        let mut t = tree();
+        t.source.start(200, ROOT_PID, "/bin/cc", 2);
+        t.source.get(200).start_ms = Some(0.0);
+        // A second of work, then two of sleep.
+        for i in 1..=600 {
+            let now_ms = f64::from(i) * 5.0;
+            t.source.get(200).cpu_user_ms = now_ms.min(1_000.0);
+            t.scan(now_ms);
+        }
+        t.source.get(200).exited = true;
+        t.scan(3_005.0);
+        let spans = t.finish(4_000.0, &exit());
+        assert_eq!(spans[1].cpu_samples, [(1_000.0, 1_000.0), (3_005.0, 1_000.0)]);
+        assert!(spans[0].cpu_samples.is_empty(), "no CPU time used");
+    }
+
+    #[test]
+    fn cpu_samples_end_with_the_measurement() {
+        let mut growth = Growth::new(0.0);
+        for (ms, cpu) in [(60.0, 60.0), (70.0, 65.0), (120.0, 60.0), (400.0, 60.0), (452.0, 110.0)]
+        {
+            growth.note(ms, cpu);
+        }
+        // The command exited at 450, which was noticed at 452.
+        assert_eq!(growth.finish(450.0, 110.0), [(60.0, 60.0), (400.0, 60.0), (450.0, 110.0)]);
     }
 
     #[test]

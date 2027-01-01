@@ -60,9 +60,14 @@ impl CpuHistory {
         (cpu + offset - from_cpu) / (ms - from_ms)
     }
 
-    /// The points for [`crate::model::ProcessSpan::cpu_samples`]. Empty if the line from
-    /// the start to the end of the process says it all.
-    pub fn into_samples(self) -> Vec<(f64, f64)> {
+    /// The process, or the measurement, ended at `end_ms`. Returns the points for
+    /// [`crate::model::ProcessSpan::cpu_samples`], which are none if the line from the
+    /// start to the end of the process says it all.
+    pub fn finish(mut self, end_ms: f64, cpu_ms: f64) -> Vec<(f64, f64)> {
+        self.record(end_ms, cpu_ms);
+        if self.kept.len() == 1 {
+            return Vec::new();
+        }
         let tenths = |ms: f64| (ms * 10.0).round() / 10.0;
         let inner = self.kept.into_iter().skip(1).chain(self.latest);
         inner.map(|(ms, cpu)| (tenths(ms), tenths(cpu))).collect()
@@ -80,15 +85,23 @@ mod tests {
     }
 
     #[test]
-    fn a_steady_process_needs_one_point() {
+    fn a_steady_process_needs_no_points() {
         let mut history = CpuHistory::new(100.0);
         for i in 1..=1000 {
             // Ticks of 15.6 ms, as on Windows.
             let cpu = (f64::from(i) * 50.0 / 15.6).floor() * 15.6;
             history.record(100.0 + f64::from(i) * 50.0, cpu);
         }
-        assert_eq!(history.into_samples().len(), 1);
-        assert!(CpuHistory::new(0.0).into_samples().is_empty());
+        assert!(history.finish(50_110.0, 50_000.0).is_empty());
+        assert!(CpuHistory::new(0.0).finish(30.0, 20.0).is_empty());
+    }
+
+    #[test]
+    fn the_last_point_is_the_end() {
+        let mut history = CpuHistory::new(0.0);
+        history.record(50.0, 50.0);
+        history.record(100.0, 50.0);
+        assert_eq!(history.finish(110.0, 50.0), [(50.0, 50.0), (110.0, 50.0)]);
     }
 
     #[test]
@@ -99,7 +112,7 @@ mod tests {
             let ms = f64::from(i) * 50.0;
             history.record(ms, truth(ms));
         }
-        let samples = history.into_samples();
+        let samples = history.finish(10_000.0, truth(10_000.0));
         assert!(samples.len() <= 5, "{samples:?}");
         let points: Vec<_> = std::iter::once((0.0, 0.0)).chain(samples).collect();
         for ms in (0..=200).map(|i| f64::from(i) * 50.0) {
@@ -119,7 +132,7 @@ mod tests {
             history.record(point.0, point.1);
             values.push(point);
         }
-        let points: Vec<_> = std::iter::once((0.0, 0.0)).chain(history.into_samples()).collect();
+        let points: Vec<_> = std::iter::once((0.0, 0.0)).chain(history.finish(0.0, 0.0)).collect();
         assert!(points.len() < 500, "{}", points.len());
         for (ms, cpu) in values {
             assert!((value_at(&points, ms) - cpu).abs() <= TOLERANCE_MS + 0.2);
@@ -135,6 +148,7 @@ mod tests {
         history.record(60.0, f64::NAN);
         history.record(100.0, 30.0);
         history.record(150.0, 10.0);
-        assert_eq!(history.into_samples(), [(150.0, 30.0)]);
+        history.record(200.0, 5.0);
+        assert_eq!(history.finish(190.0, 50.0), [(150.0, 30.0), (200.0, 30.0)]);
     }
 }

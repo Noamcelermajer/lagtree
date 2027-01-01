@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 
 use super::pty::Pty;
 use crate::model::StreamKind;
+use crate::platform::hints;
 
 const SHELL: &str = "/bin/sh";
 /// Used if `PATH` is not set, like the C library does.
@@ -20,8 +21,6 @@ const DEFAULT_PATH: &str = "/usr/bin:/bin";
 /// A command that was looked up but not started yet.
 #[derive(Debug)]
 pub(super) struct Target {
-    /// What the user typed, for messages.
-    name: String,
     pub program: PathBuf,
     /// Including `argv[0]`.
     pub args: Vec<String>,
@@ -40,14 +39,14 @@ fn error(kind: ErrorKind, message: impl Into<String>) -> io::Error {
 
 impl Target {
     pub fn resolve(command: &[String]) -> io::Result<Self> {
-        let name =
-            command.first().ok_or_else(|| error(ErrorKind::InvalidInput, "no command given"))?;
+        let name = command.first();
+        let name = name.ok_or_else(|| error(ErrorKind::InvalidInput, "no command given"))?;
         if command.iter().any(|a| a.contains('\0')) {
             return Err(error(ErrorKind::InvalidInput, "an argument contains NUL"));
         }
-        let path = env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into());
-        let program = find_program(name, &path)?;
-        Ok(Self { name: name.clone(), program, args: command.to_vec() })
+        let path = search_path();
+        let program = find_program(name, &path)?.ok_or_else(|| not_found(command, &path))?;
+        Ok(Self { program, args: command.to_vec() })
     }
 
     /// Start the command inside `pty`, or connected to two pipes.
@@ -118,20 +117,23 @@ impl Target {
     }
 
     fn describe_error(&self, e: &io::Error) -> io::Error {
-        let name = &self.name;
         let program = self.program.display();
         match e.raw_os_error() {
-            Some(libc::ENOENT | libc::ENOTDIR) => match missing_interpreter(&self.program) {
-                Some(interpreter) => error(
-                    ErrorKind::NotFound,
-                    format!("cannot start {program}: its interpreter {interpreter} does not exist"),
-                ),
-                None if self.program.exists() => error(
-                    ErrorKind::NotFound,
-                    format!("cannot start {program}: the loader it needs is not installed"),
-                ),
-                None => error(ErrorKind::NotFound, format!("command not found: {name}")),
-            },
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG) => {
+                match missing_interpreter(&self.program) {
+                    Some(interpreter) => error(
+                        ErrorKind::NotFound,
+                        format!(
+                            "cannot start {program}: its interpreter {interpreter} does not exist"
+                        ),
+                    ),
+                    None if self.program.exists() => error(
+                        ErrorKind::NotFound,
+                        format!("cannot start {program}: the loader it needs is not installed"),
+                    ),
+                    None => not_found(&self.args, &search_path()),
+                }
+            }
             Some(libc::EACCES) => not_executable(&self.program),
             Some(libc::ENOEXEC) => wrong_format(&self.program),
             #[cfg(target_os = "macos")]
@@ -159,10 +161,14 @@ fn wrong_format(program: &Path) -> io::Error {
     )
 }
 
-/// Look a command up the way `execvp` does.
-fn find_program(name: &str, path: &OsStr) -> io::Result<PathBuf> {
+fn search_path() -> OsString {
+    env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into())
+}
+
+/// Look a command up the way `execvp` does. A path is returned without a check.
+fn find_program(name: &str, path: &OsStr) -> io::Result<Option<PathBuf>> {
     if name.contains('/') {
-        return Ok(name.into());
+        return Ok(Some(name.into()));
     }
     let mut denied = None;
     if !name.is_empty() {
@@ -174,20 +180,24 @@ fn find_program(name: &str, path: &OsStr) -> io::Result<PathBuf> {
                 continue;
             }
             if is_executable(&candidate) {
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
             denied.get_or_insert(candidate);
         }
     }
-    if let Some(program) = denied {
-        return Err(not_executable(&program));
-    }
-    let hint = if !name.is_empty() && Path::new(name).is_file() {
+    denied.map_or(Ok(None), |program| Err(not_executable(&program)))
+}
+
+/// The error for a command that does not exist, with advice what to type instead.
+fn not_found(command: &[String], path: &OsStr) -> io::Error {
+    let name = command.first().map_or("", String::as_str);
+    let hint = if !name.contains('/') && Path::new(name).is_file() {
         format!(" (it exists in the current directory: use ./{name})")
     } else {
-        String::new()
+        let exists = |name: &str| matches!(find_program(name, path), Ok(Some(p)) if p.is_file());
+        hints::for_missing(command, &exists)
     };
-    Err(error(ErrorKind::NotFound, format!("command not found: {name}{hint}")))
+    error(ErrorKind::NotFound, format!("command not found: {name}{hint}"))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -265,16 +275,31 @@ mod tests {
     #[test]
     fn lookup() {
         let path = OsStr::new("/nonexistent::/bin:/usr/bin");
-        assert!(find_program("sh", path).unwrap().ends_with("bin/sh"));
-        assert_eq!(find_program("./x/y", path).unwrap(), Path::new("./x/y"));
+        assert!(find_program("sh", path).unwrap().unwrap().ends_with("bin/sh"));
+        assert_eq!(find_program("./x/y", path).unwrap().unwrap(), Path::new("./x/y"));
         for name in ["", "surely-not-a-command"] {
-            let e = find_program(name, path).unwrap_err();
-            assert_eq!(e.kind(), ErrorKind::NotFound);
-            assert_eq!(e.to_string(), format!("command not found: {name}"));
+            assert_eq!(find_program(name, path).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn advice_for_missing_commands() {
+        let message = |command: &[&str]| {
+            let command: Vec<String> = command.iter().map(|a| a.to_string()).collect();
+            let e = not_found(&command, OsStr::new("/bin:/usr/bin"));
+            assert_eq!(e.kind(), ErrorKind::NotFound);
+            e.to_string()
+        };
+        assert_eq!(
+            message(&["surely-not-a-command", "x"]),
+            "command not found: surely-not-a-command"
+        );
+        assert_eq!(message(&["no such/thing"]), "command not found: no such/thing");
         // Tests run in the directory of the package.
-        let e = find_program("Cargo.toml", OsStr::new("/bin")).unwrap_err();
-        assert!(e.to_string().ends_with("use ./Cargo.toml)"), "{e}");
+        assert!(message(&["Cargo.toml"]).ends_with("use ./Cargo.toml)"));
+        assert!(message(&["cd", ".."]).ends_with(" lagtree -- sh -c 'cd ..'"));
+        assert!(message(&["ls -l /"]).ends_with(" lagtree -- ls -l /"));
+        assert!(message(&["/bin/ls -l && ls"]).ends_with(" sh -c '/bin/ls -l && ls'"));
     }
 
     #[test]

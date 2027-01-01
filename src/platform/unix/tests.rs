@@ -7,17 +7,14 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::MutexGuard;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::system::System;
-use super::tree::ProcessSource;
-use super::{read_clock, run, signals, Readers, Shared, ONE_RUN};
-use crate::model::{IoMode, ProcessSpan, RawRunOutcome, RunOptions, StreamKind};
-use crate::stream::{OutputHandler, RecordedOutput};
+use super::tree::{ProcessSource, Tree};
+use super::*;
+use crate::stream::RecordedOutput;
 
 const MODES: [IoMode; 2] = [IoMode::Pipe, IoMode::Pty];
 
@@ -195,55 +192,150 @@ fn no_output_is_lost() {
     }
 }
 
-/// Takes its time with the first chunk.
-struct SlowHandler {
-    go_on: Receiver<()>,
-    seen: Arc<Mutex<Vec<u8>>>,
+/// Stands for a terminal that is paused, or whose reader has left.
+#[derive(Default)]
+struct Trouble {
+    /// Showing anything takes until this file exists, and a second longer.
+    paused_until: Option<PathBuf>,
+    gone: Option<StreamKind>,
 }
 
-impl OutputHandler for SlowHandler {
-    fn on_bytes(&mut self, _stream: StreamKind, _now_ms: f64, chunk: &[u8]) {
-        self.seen.lock().unwrap().extend_from_slice(chunk);
-        let _ = self.go_on.recv();
+impl Trouble {
+    fn wait(&mut self) {
+        let Some(file) = self.paused_until.take() else { return };
+        let begun = Instant::now();
+        while !file.exists() && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+impl OutputHandler for Trouble {
+    fn on_bytes(&mut self, _stream: StreamKind, _now_ms: f64, _chunk: &[u8]) {
+        self.wait();
     }
 
-    fn on_tick(&mut self, _now_ms: f64, _active: &dyn Fn() -> String) {}
+    fn on_tick(&mut self, _now_ms: f64, _active: &dyn Fn() -> String) {
+        self.wait();
+    }
 
     fn finish(&mut self, _now_ms: f64) {}
+
+    fn reader_gone(&self, stream: StreamKind) -> bool {
+        self.gone == Some(stream)
+    }
 
     fn take_output(&mut self) -> RecordedOutput {
         RecordedOutput::default()
     }
 }
 
+fn shell_with(trouble: Trouble, script: &str, mode: IoMode) -> RawRunOutcome {
+    run_with(&options(&["sh", "-c", script], mode), |_| Box::new(trouble)).unwrap()
+}
+
 #[test]
-fn slow_display_does_not_lose_the_end_of_the_output() {
+fn a_paused_terminal_does_not_make_the_command_look_slower() {
+    for mode in MODES {
+        let dir = TempDir::new("paused");
+        let marker = dir.0.join("done");
+        let script = format!("echo x; sleep 0.3; echo > '{}'", marker.display());
+        let trouble = Trouble { paused_until: Some(marker), ..Trouble::default() };
+        let begun = Instant::now();
+        let o = shell_with(trouble, &script, mode);
+        let hidden_ms = begun.elapsed().as_secs_f64() * 1000.0 - o.wall_ms;
+        assert!(hidden_ms > 800.0, "{mode:?}: the pause was measured, {hidden_ms}");
+    }
+}
+
+#[test]
+fn signals_arrive_while_the_terminal_is_paused() {
+    for mode in MODES {
+        let dir = TempDir::new("paused-signal");
+        let (ready, stopped) = (dir.0.join("ready"), dir.0.join("stopped"));
+        let sender = terminate_when_ready(&ready, 1);
+        let script = format!(
+            "trap 'echo > \"{}\"; exit 9' TERM; echo x; echo > '{}'; \
+             while :; do sleep 0.05; done",
+            stopped.display(),
+            ready.display()
+        );
+        // The terminal only goes on once the command has got the signal.
+        let trouble = Trouble { paused_until: Some(stopped), ..Trouble::default() };
+        let begun = Instant::now();
+        let o = shell_with(trouble, &script, mode);
+        sender.join().unwrap();
+        assert_eq!((o.exit_code, o.interrupted), (9, true));
+        assert!(begun.elapsed() < Duration::from_secs(15), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_command_nobody_reads_finds_out() {
+    // Ignores the signals, so that only errors can end it. The `echo` of a shell does not
+    // always report them.
+    let script = "trap '' HUP PIPE; while /bin/echo x; do sleep 0.02; done 2>/dev/null; exit 6";
+    for (mode, stream) in MODES.into_iter().zip([StreamKind::Stdout, StreamKind::Pty]) {
+        let begun = Instant::now();
+        let trouble = Trouble { gone: Some(stream), ..Trouble::default() };
+        let script = format!("sleep 30 & (sleep 25; kill -KILL $$) >/dev/null 2>&1 & {script}");
+        let o = shell_with(trouble, &script, mode);
+        for p in o.processes.iter().filter(|p| !p.exited) {
+            kill(p.pid, libc::SIGKILL);
+        }
+        assert_eq!((o.exit_code, o.interrupted), (6, false), "{mode:?}");
+        assert!(!o.warnings.iter().any(|w| w.contains("--pipe")), "{:?}", o.warnings);
+        assert!(begun.elapsed() < Duration::from_secs(20), "{mode:?}");
+    }
+}
+
+/// A reader of our own socket, which the other side never closes.
+#[test]
+fn stopping_a_reader_closes_its_descriptor() {
     let _quiet = no_other_run();
     let (theirs, ours) = UnixStream::pair().unwrap();
     let mut command = File::from(OwnedFd::from(theirs));
-    let (release, go_on) = mpsc::channel();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let shared = Arc::new(Shared {
-        handler: Mutex::new(Box::new(SlowHandler { go_on, seen: Arc::clone(&seen) })),
-        start: Instant::now(),
-        open_readers: AtomicUsize::new(1),
-        last_output: AtomicU64::new(0),
-    });
-    let mut readers = Readers::prepare().unwrap();
-    command.write_all(b"first ").unwrap();
-    readers.start(&shared, File::from(OwnedFd::from(ours)), StreamKind::Stdout, None);
-    while seen.lock().unwrap().is_empty() {
+    let (stopper, stop) = poll::stop_pair().unwrap();
+    let tree = Tree::new(System::prepare(), 0, 0, "", &[]);
+    let scanned = Poller::start(tree, Instant::now()).scanned();
+    let opts = options(&[], IoMode::Pipe);
+    let display = Display { opts, scanned, master: None, stop: stop.clone() };
+    let pump = Pump::start(Instant::now(), Box::new(Trouble::default()), display);
+    spawn_reader(pump.inlet(StreamKind::Stdout), File::from(OwnedFd::from(ours)), stop);
+    command.write_all(b"x").unwrap();
+    assert!(!pump.inlets_closed());
+    drop(stopper);
+    let begun = Instant::now();
+    while command.write_all(b"x").is_ok() {
+        assert!(begun.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(shared.idle_handler().is_none(), "the handler is busy");
-    command.write_all(b"last").unwrap();
-    // The writer stays open, like that of a process left running.
-    let stopping = std::thread::spawn(move || readers.stop());
-    std::thread::sleep(Duration::from_millis(20));
-    drop(release);
-    stopping.join().unwrap();
-    assert_eq!(*seen.lock().unwrap(), b"first last");
-    assert!(shared.readers_done());
+    pump.finish(&mut || false).unwrap();
+}
+
+/// Otherwise the subreaper flag would be restored at any time, even during the next run.
+#[test]
+fn the_display_does_not_keep_the_tree_alive() {
+    let _quiet = no_other_run();
+    let poller = Poller::start(Tree::new(System::prepare(), 0, 0, "", &[]), Instant::now());
+    let scanned = poller.scanned();
+    assert_eq!(scanned.with_active(|active| active.count()), Some(1));
+    drop(poller);
+    assert_eq!(scanned.with_active(|active| active.count()), None);
+}
+
+#[test]
+fn a_stopped_command_has_not_exited() {
+    for mode in MODES {
+        let o = shell("(sleep 0.3; kill -CONT $$) & kill -STOP $$; echo resumed; exit 4", mode);
+        assert_eq!((o.exit_code, texts(&o)), (4, vec!["resumed"]));
+        assert!(o.wall_ms > 250.0, "{mode:?}: {}", o.wall_ms);
+    }
+    for code in [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED] {
+        assert!(!only_paused(code));
+    }
+    assert!(only_paused(libc::CLD_STOPPED) && only_paused(libc::CLD_CONTINUED));
 }
 
 #[test]
@@ -273,7 +365,7 @@ fn death_by_signal() {
 #[test]
 fn background_process_stays_alive() {
     // The second variant also keeps the output open.
-    for redirect in [">/dev/null 2>&1", ""] {
+    for (redirect, open) in [(">/dev/null 2>&1", false), ("", true)] {
         let began = Instant::now();
         let script = format!("trap '' HUP; sleep 30 {redirect} & sleep 0.3; echo done; exit 5");
         for mode in MODES {
@@ -282,11 +374,57 @@ fn background_process_stays_alive() {
             assert!(kill(sleep.pid, libc::SIGKILL), "should still be running");
             assert_eq!((sleep.exited, sleep.exit_code, sleep.end_ms), (false, None, o.wall_ms));
             assert_eq!((o.exit_code, texts(&o)), (5, vec!["done"]));
-            let warning = "1 background process was still running when the command finished";
-            assert!(o.warnings.iter().any(|w| w == warning), "{:?}", o.warnings);
+            let warning = o.warnings.iter().find(|w| w.contains("still running")).unwrap();
+            assert!(warning.starts_with("1 background process was still running"), "{warning}");
+            // macOS takes the terminal away from everybody once the command has exited.
+            if mode == IoMode::Pipe || cfg!(target_os = "linux") {
+                assert_eq!(warning.contains("later output is not shown"), open, "{mode:?}");
+            }
         }
         assert!(began.elapsed() < Duration::from_secs(25));
     }
+}
+
+#[test]
+fn work_after_the_exit_does_not_count() {
+    // The output goes on, so lagtree looks at the tree for a good while longer.
+    let script = "trap '' HUP; (i=0; while :; do i=$((i+1)); done) & \
+                  (for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; echo $i; done) & sleep 0.3";
+    for mode in MODES {
+        let o = shell(script, mode);
+        let burner =
+            o.processes.iter().max_by(|a, b| a.cpu_total_ms().total_cmp(&b.cpu_total_ms()));
+        let burner = burner.unwrap();
+        kill(burner.pid, libc::SIGKILL);
+        assert!(!burner.exited && burner.cpu_total_ms() > 30.0, "{burner:?}");
+        // Linux counts in steps of 10 ms, for user and kernel time.
+        assert!(burner.cpu_total_ms() <= burner.duration_ms() + 30.0, "{mode:?}: {burner:?}");
+        assert!(o.processes.iter().all(|p| p.end_ms <= o.wall_ms));
+    }
+}
+
+#[test]
+fn hang_ups_count_only_around_the_exit() {
+    let process = |end_ms, exit_code| {
+        let mut tree = Tree::new(System::prepare(), 0, 0, "", &[]);
+        let exit = RootExit { code: exit_code, ..RootExit::default() };
+        tree.finish(end_ms, &exit).remove(0)
+    };
+    let _quiet = no_other_run();
+    let root = process(1000.0, 129);
+    let others = [process(995.0, 129), process(1000.0, 0), process(500.0, 129)];
+    let all: Vec<ProcessSpan> = std::iter::once(root).chain(others).collect();
+    let warning = hung_up_warning(&all, 1000.0).unwrap();
+    assert!(warning.starts_with("1 background process ended together"), "{warning}");
+    assert_eq!(hung_up_warning(&all[..1], 1000.0), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn background_processes_that_lose_their_terminal_are_mentioned() {
+    let o = shell("sleep 30 & sleep 0.3", IoMode::Pty);
+    assert_eq!(by_command_line(&o, "sleep 30").exit_code, Some(129));
+    assert!(o.warnings.iter().any(|w| w.starts_with("1 background process ended")), "{o:#?}");
 }
 
 #[cfg(target_os = "linux")]
@@ -297,6 +435,7 @@ fn orphans_are_adopted_and_collected() {
     assert_eq!((orphan.exited, orphan.exit_code), (true, Some(0)));
     assert!(orphan.end_ms < o.wall_ms);
 
+    // At once, or it would happen in the middle of the next run.
     let _quiet = no_other_run();
     let mut adopts: libc::c_int = -1;
     // SAFETY: writes one int.
@@ -323,11 +462,13 @@ fn insisting_kills_the_whole_tree() {
         let dir = TempDir::new("insist");
         let marker = dir.0.join("ready");
         let sender = terminate_when_ready(&marker, 3);
-        let script = format!("trap '' TERM; echo > '{}'; sleep 30; sleep 30", marker.display());
+        let script =
+            format!("trap '' TERM; sleep 30 & sleep 0.1; echo > '{}'; wait", marker.display());
         let o = shell(&script, mode);
         sender.join().unwrap();
         assert_eq!((o.exit_code, o.interrupted), (137, true));
-        assert!(o.processes.len() > 1 && o.processes.iter().all(|p| p.exited), "{o:#?}");
+        assert!(by_command_line(&o, "sleep 30").exited);
+        assert!(o.processes.iter().all(|p| p.exited), "{o:#?}");
     }
 }
 
@@ -340,6 +481,8 @@ fn start_errors() {
     let folder = dir.0.to_str().unwrap();
     for mode in MODES {
         for (command, kind, message) in [
+            ("no/such thing && x", ErrorKind::NotFound, "command not found: no/such thing && x"),
+            ("cd x && /bin/ls", ErrorKind::NotFound, "lagtree -- sh -c 'cd x && /bin/ls arg'"),
             (
                 "surely-not-a-command",
                 ErrorKind::NotFound,

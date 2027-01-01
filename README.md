@@ -13,7 +13,7 @@
 
 <p align="center"><sub>A real recording, played back faster. The times shown are the measured ones.</sub></p>
 
-`npm run ci` takes 20 seconds. Which part? The log does not say, and a profiler only looks inside one
+`npm run ci` takes 23 seconds. Which part? The log does not say, and a profiler only looks inside one
 program. lagtree wraps the whole command and watches everything it starts, with nothing to configure and
 no administrator rights.
 

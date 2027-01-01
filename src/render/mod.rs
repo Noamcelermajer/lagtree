@@ -34,3 +34,27 @@ impl Default for ReportOptions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::diff;
+    use crate::testdata::{build_trace, faster_build_trace};
+
+    /// From two traces to all formats, with nothing replaced by a stand-in.
+    #[test]
+    fn a_faster_build_in_every_format() {
+        let (before, after) = (build_trace(), faster_build_trace());
+        let opts = ReportOptions::default();
+        for report in [terminal::report, markdown::report, svg::report] {
+            let text = report(&after, &opts);
+            assert!(text.contains("rustc") && text.contains("7.60s"), "{text}");
+        }
+        let comparison = diff(&before, &after);
+        for report in [terminal::diff_report, markdown::diff_report, svg::diff_report] {
+            let text = report(&comparison, &opts);
+            assert!(text.contains("rustc") && text.contains("faster"), "{text}");
+            assert!(text.contains("12.0s") && text.contains("7.60s"), "{text}");
+        }
+    }
+}

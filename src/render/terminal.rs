@@ -1,13 +1,1753 @@
 //! Reports for humans in a terminal.
+//!
+//! Everything is laid out as [`Row`]s of inked spans first. That keeps measuring apart
+//! from escape codes, and lets the Markdown report reuse the same waterfall.
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::format::{bytes, clean_text, duration, duration_change, percent_change};
 use super::ReportOptions;
-use crate::diff::TraceDiff;
-use crate::model::Trace;
+use crate::analyze::{self, Lane, StallHint, Waterfall};
+use crate::diff::{Confidence, Delta, GroupDiff, Side, StallDiff, TraceDiff};
+use crate::model::{StallContributor, StallEvent, Trace};
+use crate::stream::truncate_display_width;
 
-pub fn report(_trace: &Trace, _opts: &ReportOptions) -> String {
-    String::new()
+/// Wider cards only move the numbers away from the bars.
+const MAX_WIDTH: usize = 140;
+/// A narrower time axis says nothing.
+const MIN_CHART_WIDTH: usize = 10;
+/// The heat levels of the live gutter.
+const AMBER_MS: f64 = 500.0;
+const RED_MS: f64 = 2000.0;
+/// CPU time is counted in ticks of up to 16 ms per process, which makes the average number
+/// of busy cores meaningless for shorter runs.
+const MIN_WALL_FOR_CORES_MS: f64 = 250.0;
+/// Changes below this are noise in any comparison.
+const MIN_CHANGE_MS: f64 = 10.0;
+const LEFT_TO_RIGHT_MARK: char = '\u{200E}';
+
+/// The post-mortem card. Ends with a line break.
+pub fn report(trace: &Trace, opts: &ReportOptions) -> String {
+    card(trace, &analyze::waterfall(trace, opts.collapse, opts.max_lanes), opts)
 }
 
-pub fn diff_report(_diff: &TraceDiff, _opts: &ReportOptions) -> String {
-    String::new()
+/// The comparison card. Ends with a line break.
+pub fn diff_report(diff: &TraceDiff, opts: &ReportOptions) -> String {
+    let style = Style::new(opts);
+    let mut page = Page::new(style);
+    page.rows(vec![style.rule("lagtree diff")]);
+    page.rows(diff_header(diff, style));
+    page.section(diff_wall(diff, style));
+    page.section(diff_totals(diff));
+    page.section(diff_groups(diff, opts.max_lanes, style));
+    page.section(diff_stalls(diff, opts.max_stalls, style));
+    page.finish()
+}
+
+fn card(trace: &Trace, waterfall: &Waterfall, opts: &ReportOptions) -> String {
+    let style = Style::new(opts);
+    let stalls = longest_stalls(trace, opts.max_stalls);
+    let mut page = Page::new(style);
+    page.rows(vec![style.rule("lagtree")]);
+    page.rows(header(trace, style));
+    page.rows(style.flow(totals(trace)));
+    page.rows(runs(trace, style));
+    let has_chart = worth_drawing(waterfall);
+    if has_chart {
+        let mut rows = chart(trace.wall_ms, waterfall, &stalls, style);
+        if let Some(hidden) = hidden_text(waterfall) {
+            rows.extend(style.wrap(Ink::Dim, &format!("{hidden}, --top 0 shows all")));
+        }
+        page.section(rows);
+    }
+    let waits = stall_list(trace, &stalls, style);
+    if has_chart || !stalls.is_empty() {
+        page.section(waits);
+    } else {
+        page.rows(waits);
+    }
+    page.section(footer(trace, style));
+    page.finish()
+}
+
+// Styling and layout primitives
+
+/// Colours are limited to those that stay readable on light and dark backgrounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ink {
+    Plain,
+    Bold,
+    Dim,
+    /// Red text that must not be missed.
+    Alert,
+    Red,
+    Amber,
+    Green,
+    Cyan,
+}
+
+impl Ink {
+    fn code(self) -> Option<&'static str> {
+        match self {
+            Ink::Plain => None,
+            Ink::Bold => Some("\x1b[1m"),
+            Ink::Dim => Some("\x1b[2m"),
+            Ink::Alert => Some("\x1b[1;31m"),
+            Ink::Red => Some("\x1b[31m"),
+            Ink::Amber => Some("\x1b[33m"),
+            Ink::Green => Some("\x1b[32m"),
+            Ink::Cyan => Some("\x1b[36m"),
+        }
+    }
+
+    fn for_wait(ms: f64) -> Self {
+        if ms >= RED_MS {
+            Ink::Alert
+        } else if ms >= AMBER_MS {
+            Ink::Amber
+        } else {
+            Ink::Plain
+        }
+    }
+}
+
+/// Available width and character set.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Style {
+    color: bool,
+    ascii: bool,
+    width: usize,
+}
+
+impl Style {
+    fn new(opts: &ReportOptions) -> Self {
+        Self { color: opts.color, ascii: opts.ascii, width: opts.width.clamp(1, MAX_WIDTH) }
+    }
+
+    /// For reports that are not shown in a terminal.
+    pub(super) fn plain(width: usize) -> Self {
+        Self { color: false, ascii: false, width }
+    }
+
+    fn pick<T>(self, unicode: T, ascii: T) -> T {
+        if self.ascii {
+            ascii
+        } else {
+            unicode
+        }
+    }
+
+    /// Text from the trace, made harmless and cut to `max` columns.
+    fn data(self, text: &str, max: usize) -> String {
+        let text = clean_text(text);
+        self.cut(&if self.ascii { to_ascii(&text) } else { text }, max)
+    }
+
+    /// Cut text that is already harmless.
+    fn cut(self, text: &str, max: usize) -> String {
+        if self.ascii {
+            if text.len() <= max {
+                return text.to_string();
+            }
+            let dots = max.min(3);
+            return text.chars().take(max - dots).chain("...".chars().take(dots)).collect();
+        }
+        let mut text = truncate_display_width(text, max);
+        if text.chars().any(is_rtl) && !text.ends_with(LEFT_TO_RIGHT_MARK) {
+            // Terminals with bidi support would otherwise pull the numbers that follow
+            // to the left of the name.
+            text.push(LEFT_TO_RIGHT_MARK);
+        }
+        text
+    }
+
+    fn rule(self, title: &str) -> Row {
+        let line = self.pick("─", "-");
+        let rest = self.width.saturating_sub(title.len() + 4);
+        Row::new(Ink::Dim, format!("{} {title} {}", line.repeat(2), line.repeat(rest)))
+    }
+
+    /// Lay out short facts next to each other, continuing on the next line when full.
+    fn flow(self, facts: Vec<Row>) -> Vec<Row> {
+        let airy = self.flow_with(self.pick("  ·  ", "  -  "), facts.clone());
+        let dense = self.flow_with(self.pick(" · ", " - "), facts);
+        if dense.len() < airy.len() {
+            dense
+        } else {
+            airy
+        }
+    }
+
+    fn flow_with(self, separator: &str, facts: Vec<Row>) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        for fact in facts {
+            match rows.last_mut() {
+                Some(row) if row.width() + separator.width() + fact.width() <= self.width => {
+                    row.push(Ink::Dim, separator);
+                    row.append(fact);
+                }
+                _ => rows.push(fact),
+            }
+        }
+        rows
+    }
+
+    /// Break a sentence into rows.
+    fn wrap(self, ink: Ink, text: &str) -> Vec<Row> {
+        let mut lines = vec![String::new()];
+        for word in text.split_whitespace() {
+            let mut word = word.to_string();
+            loop {
+                let line = lines.last_mut().expect("never empty");
+                let gap = usize::from(!line.is_empty());
+                if line.width() + gap + word.width() <= self.width {
+                    line.push_str(&" ".repeat(gap));
+                    line.push_str(&word);
+                    break;
+                }
+                if line.is_empty() {
+                    let head = prefix_of_width(&word, self.width);
+                    if head.is_empty() {
+                        break;
+                    }
+                    word = word.split_off(head.len());
+                    line.push_str(&head);
+                }
+                lines.push(String::new());
+            }
+        }
+        lines.into_iter().filter(|l| !l.is_empty()).map(|l| Row::new(ink, l)).collect()
+    }
+}
+
+/// The longest start of `text` that fits into `max` columns.
+fn prefix_of_width(text: &str, max: usize) -> String {
+    let mut width = 0;
+    text.chars()
+        .take_while(|c| {
+            width += c.width().unwrap_or(0);
+            width <= max
+        })
+        .collect()
+}
+
+fn is_rtl(c: char) -> bool {
+    matches!(c,
+        '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFE}'
+        | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
+}
+
+/// Spell common symbols with 7-bit characters and replace everything else by `?`.
+fn to_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            _ if c.is_ascii() => out.push(c),
+            '×' => out.push('x'),
+            '·' | '•' | '‐'..='―' | '─' | '━' => out.push('-'),
+            '│' | '┃' => out.push('|'),
+            '‘' | '’' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '…' => out.push_str("..."),
+            '→' => out.push_str("->"),
+            'µ' | 'μ' => out.push('u'),
+            _ if c.width() == Some(0) => {}
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// One line of a report.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Row {
+    spans: Vec<(Ink, String)>,
+}
+
+impl Row {
+    fn new(ink: Ink, text: impl Into<String>) -> Self {
+        Self { spans: vec![(ink, text.into())] }
+    }
+
+    fn with(mut self, ink: Ink, text: impl Into<String>) -> Self {
+        self.push(ink, text);
+        self
+    }
+
+    fn push(&mut self, ink: Ink, text: impl Into<String>) {
+        self.spans.push((ink, text.into()));
+    }
+
+    fn append(&mut self, other: Row) {
+        self.spans.extend(other.spans);
+    }
+
+    fn width(&self) -> usize {
+        self.spans.iter().map(|(_, text)| text.width()).sum()
+    }
+
+    /// Fill up with spaces to `column`.
+    fn pad_to(&mut self, column: usize) {
+        let missing = column.saturating_sub(self.width());
+        self.push(Ink::Plain, " ".repeat(missing));
+    }
+
+    /// Append `text` so that it ends at `column`.
+    fn push_right(&mut self, ink: Ink, text: &str, column: usize) {
+        self.pad_to(column.saturating_sub(text.width()));
+        self.push(ink, text);
+    }
+
+    pub(super) fn render(&self, style: Style) -> String {
+        let mut spans: Vec<(Ink, String)> = Vec::new();
+        let mut room = style.width;
+        for (ink, text) in &self.spans {
+            let text = prefix_of_width(text, room);
+            room -= text.width().min(room);
+            match spans.last_mut() {
+                Some((last, joined)) if last == ink => joined.push_str(&text),
+                _ => spans.push((*ink, text)),
+            }
+        }
+        while let Some((_, text)) = spans.last_mut() {
+            text.truncate(text.trim_end().len());
+            if !text.is_empty() {
+                break;
+            }
+            spans.pop();
+        }
+        spans
+            .into_iter()
+            .map(|(ink, text)| match ink.code() {
+                Some(code) if style.color && !text.trim().is_empty() => {
+                    format!("{code}{text}\x1b[0m")
+                }
+                _ => text,
+            })
+            .collect()
+    }
+}
+
+struct Page {
+    style: Style,
+    out: String,
+}
+
+impl Page {
+    fn new(style: Style) -> Self {
+        Self { style, out: String::new() }
+    }
+
+    fn rows(&mut self, rows: Vec<Row>) {
+        for row in rows {
+            self.out.push_str(&row.render(self.style));
+            self.out.push('\n');
+        }
+    }
+
+    /// Rows with an empty line in front, or nothing at all.
+    fn section(&mut self, rows: Vec<Row>) {
+        if !rows.is_empty() {
+            self.out.push('\n');
+            self.rows(rows);
+        }
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+}
+
+// Header and footer
+
+fn header(trace: &Trace, style: Style) -> Vec<Row> {
+    let status = status(trace);
+    let command = command_text(&trace.command_line(), usize::MAX, style);
+    let status_at = style.width.saturating_sub(status.width());
+    if command.width() + 2 <= status_at {
+        let mut row = Row::new(Ink::Bold, command);
+        row.pad_to(status_at);
+        row.append(status);
+        return vec![row];
+    }
+    vec![Row::new(Ink::Bold, style.cut(&command, style.width)), status]
+}
+
+fn command_text(command: &str, max: usize, style: Style) -> String {
+    let text = style.data(command, max);
+    if text.is_empty() {
+        return style.cut("(empty command)", max);
+    }
+    text
+}
+
+fn status(trace: &Trace) -> Row {
+    let wall = duration(trace.wall_ms);
+    if trace.interrupted {
+        Row::new(Ink::Alert, "interrupted").with(Ink::Plain, format!(" after {wall}"))
+    } else if trace.exit_code != 0 {
+        Row::new(Ink::Alert, format!("failed with {}", exit_text(trace.exit_code)))
+            .with(Ink::Plain, format!(" after {wall}"))
+    } else {
+        Row::new(Ink::Green, "exit 0")
+            .with(Ink::Plain, " in ")
+            .with(Ink::Bold, duration(trace.wall_ms))
+    }
+}
+
+/// Windows reports crashes as NTSTATUS values, which are only known in hex.
+pub(super) fn exit_text(code: i32) -> String {
+    if code < -0xFFFF {
+        format!("exit 0x{:08X}", code as u32)
+    } else {
+        format!("exit {code}")
+    }
+}
+
+/// The facts of the totals line. Also used by the Markdown report.
+pub(super) fn totals(trace: &Trace) -> Vec<Row> {
+    let fact = |label: &str, value: String| {
+        Row::new(Ink::Dim, format!("{label} ")).with(Ink::Plain, value)
+    };
+    let mut cpu = fact("CPU", duration(trace.total_cpu_ms));
+    if trace.wall_ms >= MIN_WALL_FOR_CORES_MS && trace.total_cpu_ms > 0.0 {
+        let busy = cores(trace.total_cpu_ms / trace.wall_ms);
+        cpu.push(Ink::Dim, format!(" (avg {busy} of {})", count(trace.cpus as usize, "core")));
+    }
+    let mut facts = vec![Row::new(Ink::Plain, count(trace.processes.len(), "process")), cpu];
+    if trace.peak_rss_bytes > 0 {
+        facts.push(
+            fact("peak RSS", bytes(trace.peak_rss_bytes)).with(Ink::Dim, " (largest process)"),
+        );
+    }
+    facts.push(fact(trace.capture_method.io_label(), bytes(trace.total_io_bytes)));
+    facts
+}
+
+fn cores(n: f64) -> String {
+    if !n.is_finite() {
+        "?".into()
+    } else if n < 0.095 {
+        format!("{:.2}", n.max(0.0))
+    } else {
+        format!("{n:.1}")
+    }
+}
+
+/// `1 process`, `20 processes`, `1 line`, `3 lines`.
+pub(super) fn count(n: usize, noun: &str) -> String {
+    let ending = match (n, noun.ends_with('s')) {
+        (1, _) => "",
+        (_, true) => "es",
+        (_, false) => "s",
+    };
+    format!("{n} {noun}{ending}")
+}
+
+/// Statistics of repeated runs, empty for a single run.
+pub(super) fn runs_text(trace: &Trace) -> Option<String> {
+    let m = trace.multi_run.as_ref()?;
+    let warmup = match m.warmup {
+        0 => String::new(),
+        n => format!(" after {}", count(n, "warmup run")),
+    };
+    Some(format!(
+        "{}{warmup}: median {}, {} to {}. Shown is the run closest to the median.",
+        count(m.runs, "run"),
+        duration(m.median_ms),
+        duration(m.min_ms),
+        duration(m.max_ms),
+    ))
+}
+
+fn runs(trace: &Trace, style: Style) -> Vec<Row> {
+    runs_text(trace).map_or(Vec::new(), |text| style.wrap(Ink::Plain, &text))
+}
+
+fn footer(trace: &Trace, style: Style) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for warning in &trace.warnings {
+        let text = style.data(&format!("warning: {warning}"), usize::MAX);
+        rows.extend(style.wrap(Ink::Amber, &text));
+    }
+    for note in capture_notes(trace) {
+        rows.extend(style.wrap(Ink::Dim, &note));
+    }
+    rows.extend(style.flow(vec![
+        Row::new(Ink::Dim, format!("captured by {}", trace.capture_method.label())),
+        Row::new(Ink::Dim, format!("run {}", style.data(&trace.id, 40))),
+    ]));
+    rows
+}
+
+/// What the numbers do not include.
+pub(super) fn capture_notes(trace: &Trace) -> Vec<String> {
+    let mut notes = Vec::new();
+    if trace.dropped_lines > 0 {
+        notes.push(format!(
+            "{} of output not recorded, the limit was reached",
+            count(trace.dropped_lines as usize, "line")
+        ));
+    }
+    if !trace.capture_method.is_exact() {
+        notes.push(
+            "processes are found by polling, very short-lived ones can be missed".to_string(),
+        );
+    }
+    notes
+}
+
+// Waterfall
+
+/// A single process that fills the whole chart tells nothing the header does not.
+pub(super) fn worth_drawing(waterfall: &Waterfall) -> bool {
+    waterfall.hidden_lanes > 0
+        || waterfall.lanes.len() > 1
+        || waterfall.lanes.iter().any(|l| l.count > 1)
+}
+
+/// Text of the numeric columns of one lane, in the order wall, CPU, peak RSS, I/O.
+type Cells = [String; 4];
+const CELL_TITLES: [&str; 4] = ["wall", "CPU", "peak RSS", "I/O"];
+/// Card width from which on a numeric column is shown.
+const CELL_MIN_WIDTH: [usize; 4] = [0, 80, 96, 120];
+
+/// Widest allowed name column.
+fn name_limit(style: Style) -> usize {
+    (style.width * 3 / 10).clamp(9, 40)
+}
+
+struct Columns {
+    name: usize,
+    /// Width of each numeric column, 0 if it is hidden.
+    cells: [usize; 4],
+    chart: usize,
+}
+
+impl Columns {
+    fn new(names: &[usize], rows: &[Cells], style: Style) -> Self {
+        let name = names.iter().copied().max().unwrap_or(0).clamp(9, name_limit(style));
+        let cells = std::array::from_fn(|i| {
+            if style.width < CELL_MIN_WIDTH[i] {
+                return 0;
+            }
+            rows.iter().map(|r| r[i].width()).chain([CELL_TITLES[i].len()]).max().unwrap_or(0)
+        });
+        let used = name + cells.iter().filter(|w| **w > 0).map(|w| w + 2).sum::<usize>() + 2;
+        let chart = Some(style.width.saturating_sub(used)).filter(|w| *w >= MIN_CHART_WIDTH);
+        Self { name, cells, chart: chart.unwrap_or(0) }
+    }
+
+    fn push_cells(&self, row: &mut Row, cells: &Cells, ink: Ink) {
+        let mut column = self.name;
+        row.pad_to(column);
+        for (text, width) in cells.iter().zip(self.cells).filter(|(_, w)| *w > 0) {
+            column += 2 + width;
+            row.push_right(ink, text, column);
+        }
+        row.pad_to(column + 2);
+    }
+}
+
+/// The waterfall with a time axis, and a last row that marks the longest waits.
+pub(super) fn chart(
+    wall_ms: f64,
+    waterfall: &Waterfall,
+    stalls: &[&StallEvent],
+    style: Style,
+) -> Vec<Row> {
+    let lanes = &waterfall.lanes;
+    let any_running = lanes.iter().any(|l| l.still_running);
+    let cells: Vec<Cells> = lanes.iter().map(|l| lane_cells(l, any_running, style)).collect();
+    let prefixes = tree_prefixes(lanes, style);
+    let detailed = style.width >= 60;
+    let label = |i: usize, room: usize| {
+        let lane = &lanes[i];
+        let detail = lane.detail.as_deref().filter(|_| detailed);
+        let room = room.saturating_sub(prefixes[i].width());
+        let (name, rest) = label_parts(&lane.name, detail, lane.count, room, style);
+        Row::new(Ink::Dim, prefixes[i].clone()).with(Ink::Plain, name).with(Ink::Dim, rest)
+    };
+    let names: Vec<usize> = (0..lanes.len()).map(|i| label(i, usize::MAX).width()).collect();
+    let columns = Columns::new(&names, &cells, style);
+    let drawable = columns.chart > 0 && wall_ms.is_finite() && wall_ms > 0.0;
+
+    let mut head = Row::new(Ink::Bold, "waterfall");
+    columns.push_cells(&mut head, &CELL_TITLES.map(String::from), Ink::Dim);
+    if drawable {
+        head.push(Ink::Dim, axis(wall_ms, columns.chart));
+    }
+    let mut rows = vec![head];
+    for (i, lane) in lanes.iter().enumerate() {
+        let mut row = label(i, columns.name);
+        columns.push_cells(&mut row, &cells[i], Ink::Plain);
+        if drawable {
+            row.push(lane_ink(lanes, i, wall_ms), lane_bar(lane, wall_ms, columns.chart, style));
+        }
+        rows.push(row);
+    }
+    if drawable && !stalls.is_empty() {
+        let mut row = Row::new(Ink::Dim, "waits");
+        columns.push_cells(&mut row, &Cells::default(), Ink::Dim);
+        row.append(wait_marks(stalls, wall_ms, columns.chart, style));
+        rows.push(row);
+    }
+    if any_running {
+        rows.extend(style.wrap(Ink::Dim, "+ still running when the command ended"));
+    }
+    rows
+}
+
+fn lane_cells(lane: &Lane, any_running: bool, style: Style) -> Cells {
+    let mark = match (lane.still_running, any_running) {
+        (true, _) => "+",
+        (false, true) => " ",
+        (false, false) => "",
+    };
+    [
+        format!("{}{mark}", duration(lane.busy_ms)),
+        duration(lane.cpu_ms),
+        // Every process uses memory, so zero means that it could not be measured.
+        match lane.peak_rss_bytes {
+            0 => style.pick("–", "-").to_string(),
+            n => bytes(n),
+        },
+        bytes(lane.io_bytes),
+    ]
+}
+
+/// How many lanes the limit cut off, if any.
+pub(super) fn hidden_text(waterfall: &Waterfall) -> Option<String> {
+    (waterfall.hidden_lanes > 0).then(|| {
+        format!(
+            "{} ({}) not shown",
+            count(waterfall.hidden_lanes, "more lane"),
+            count(waterfall.hidden_processes, "process"),
+        )
+    })
+}
+
+/// Tree lines in front of every lane. Lanes are in depth-first order, so a lane has a
+/// later sibling if its depth shows up again before a smaller one.
+fn tree_prefixes(lanes: &[Lane], style: Style) -> Vec<String> {
+    let (tee, elbow, pipe) = style.pick(("├ ", "└ ", "│ "), ("|-", "`-", "| "));
+    // Half of the column is left for names, deeper trees lose their outer levels.
+    let most = name_limit(style) / 4;
+    // continues[d]: a lane of depth d follows below within the same parent.
+    let mut continues: Vec<bool> = Vec::new();
+    let mut prefixes: Vec<String> = lanes
+        .iter()
+        .rev()
+        .map(|lane| {
+            continues.truncate(lane.depth + 1);
+            continues.resize(lane.depth + 1, false);
+            let mut levels: Vec<&str> =
+                (1..lane.depth).map(|d| if continues[d] { pipe } else { "  " }).collect();
+            if lane.depth > 0 {
+                levels.push(if continues[lane.depth] { tee } else { elbow });
+            }
+            continues[lane.depth] = true;
+            if levels.len() > most {
+                levels.drain(..levels.len() - most);
+                levels[0] = style.pick("… ", "..");
+            }
+            levels.concat()
+        })
+        .collect();
+    prefixes.reverse();
+    prefixes
+}
+
+/// `rustc` and ` ×17 · app, …`, together at most `room` columns. The count survives
+/// longest because it changes the meaning of the row.
+fn label_parts(
+    name: &str,
+    detail: Option<&str>,
+    count: usize,
+    room: usize,
+    style: Style,
+) -> (String, String) {
+    let times =
+        if count > 1 { format!(" {}{count}", style.pick('×', 'x')) } else { String::new() };
+    let name = style.data(name, room.saturating_sub(times.width()));
+    let mut rest = times;
+    let room = room.saturating_sub(name.width() + rest.width());
+    if let Some(detail) = detail {
+        let separator = style.pick(" · ", " - ");
+        // Folded lanes name their longest member only.
+        let others = if count > 1 { style.pick(", …", ", ...") } else { "" };
+        let detail = style.data(detail, usize::MAX);
+        let full = separator.width() + detail.width() + others.width();
+        if !detail.is_empty() && full <= room {
+            rest.push_str(&format!("{separator}{detail}{others}"));
+        } else if !detail.is_empty() && room >= separator.width() + 4 {
+            rest.push_str(separator);
+            rest.push_str(&style.cut(&detail, room - separator.width()));
+        }
+    }
+    (name, rest)
+}
+
+/// Long-running lanes stand out. Neutral are the root, which always spans the whole run,
+/// and wrappers such as shells that live exactly as long as the one child they wait for.
+fn lane_ink(lanes: &[Lane], index: usize, wall_ms: f64) -> Ink {
+    let lane = &lanes[index];
+    let is_wrapper = lanes[index + 1..]
+        .iter()
+        .take_while(|l| l.depth > lane.depth)
+        .any(|l| l.depth == lane.depth + 1 && l.busy_ms >= lane.busy_ms * 0.9);
+    match lane.busy_ms / wall_ms {
+        _ if lane.depth == 0 || is_wrapper => Ink::Dim,
+        share if share >= 0.5 => Ink::Red,
+        share if share >= 0.2 => Ink::Amber,
+        _ => Ink::Cyan,
+    }
+}
+
+fn lane_bar(lane: &Lane, wall_ms: f64, width: usize, style: Style) -> String {
+    let cell = |ms: f64| ms / wall_ms * width as f64;
+    if lane.count > 1 {
+        let first = cell(lane.start_ms).clamp(0.0, width as f64 - 1.0) as usize;
+        return shaded_bar(&analyze::density(lane, wall_ms, width), first, style);
+    }
+    solid_bar(cell(lane.start_ms), cell(lane.end_ms), width, style)
+}
+
+/// A bar with edges finer than a cell. `from` and `to` are in cells.
+fn solid_bar(from: f64, to: f64, width: usize, style: Style) -> String {
+    // `max` and `min` also turn NaN into a number, `clamp` does not.
+    let inside = |x: f64| x.max(0.0).min(width as f64);
+    let (from, to) = (inside(from), inside(to));
+    let mut cells: Vec<char> = (0..width)
+        .map(|i| {
+            let left = (from - i as f64).clamp(0.0, 1.0);
+            let right = (to - i as f64).clamp(left, 1.0);
+            partial_block(left, right, style)
+        })
+        .collect();
+    if cells.iter().all(|c| *c == ' ') && width > 0 {
+        cells[(from as usize).min(width - 1)] = style.pick('▏', '#');
+    }
+    cells.into_iter().collect()
+}
+
+/// The character that looks most like a cell filled from `left` to `right` (0 to 1).
+fn partial_block(left: f64, right: f64, style: Style) -> char {
+    const FROM_LEFT: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+    let fill = right - left;
+    if style.ascii {
+        return if fill >= 0.5 { '#' } else { ' ' };
+    }
+    let eighths = (fill * 8.0).round() as usize;
+    if eighths == 0 || eighths == 8 || left + right < 1.0 {
+        return FROM_LEFT[eighths];
+    }
+    // Only these two exist for the right side.
+    match eighths {
+        1 | 2 => '▕',
+        3..=5 => '▐',
+        _ => '█',
+    }
+}
+
+/// One character per density value, with something visible at `first` in any case.
+fn shaded_bar(density: &[f32], first: usize, style: Style) -> String {
+    let shades = style.pick(['░', '▒', '▓', '█'], ['.', '-', '+', '#']);
+    let mut cells: Vec<char> = density
+        .iter()
+        .map(|d| match d {
+            d if *d <= 0.0 || d.is_nan() => ' ',
+            d if *d <= 0.25 => shades[0],
+            d if *d <= 0.5 => shades[1],
+            d if *d <= 0.75 => shades[2],
+            _ => shades[3],
+        })
+        .collect();
+    if cells.iter().all(|c| *c == ' ') {
+        if let Some(cell) = cells.get_mut(first) {
+            *cell = shades[0];
+        }
+    }
+    cells.into_iter().collect()
+}
+
+/// Labels at round times. Each one starts at the column of its time.
+fn axis(wall_ms: f64, width: usize) -> String {
+    let step = tick_step(wall_ms, width);
+    let mut line = String::new();
+    for i in 0..=(wall_ms / step * (1.0 + 1e-9)) as usize {
+        let ms = i as f64 * step;
+        let label = tick_label(ms);
+        let mut column = (ms / wall_ms * width as f64) as usize;
+        if column + label.len() > width {
+            // Only the end of the axis itself may be labelled from the left.
+            if column < width {
+                break;
+            }
+            column = width - label.len();
+        }
+        if !line.is_empty() && column < line.len() + 2 {
+            break;
+        }
+        line.push_str(&" ".repeat(column - line.len()));
+        line.push_str(&label);
+    }
+    line
+}
+
+/// The smallest round step that leaves room between the labels.
+fn tick_step(wall_ms: f64, width: usize) -> f64 {
+    /// 1 ms to 24 h.
+    const STEPS: [u32; 28] = [
+        1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 3_000, 5_000, 10_000, 15_000, 30_000,
+        60_000, 120_000, 300_000, 600_000, 900_000, 1_800_000, 3_600_000, 7_200_000, 10_800_000,
+        21_600_000, 43_200_000, 86_400_000,
+    ];
+    let least = wall_ms * 9.0 / width as f64;
+    let day = f64::from(STEPS[STEPS.len() - 1]);
+    let round = STEPS.into_iter().map(f64::from).find(|s| *s >= least);
+    round.unwrap_or_else(|| (least / day).ceil() * day)
+}
+
+/// `0s`, `200ms`, `1.5s`, `2m`, `1m30s`, `1h30m`.
+fn tick_label(ms: f64) -> String {
+    let ms = ms.round() as u64;
+    if ms > 0 && ms < 1000 {
+        return format!("{ms}ms");
+    }
+    if ms < 60_000 {
+        return format!("{}s", ms as f64 / 1000.0);
+    }
+    let secs = ms / 1000;
+    let parts = [(secs / 3600, 'h'), (secs / 60 % 60, 'm'), (secs % 60, 's')];
+    parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n}{unit}")).collect()
+}
+
+/// Where the waits are on the time axis. The digit is the position in the list below.
+fn wait_marks(stalls: &[&StallEvent], wall_ms: f64, width: usize, style: Style) -> Row {
+    let line = style.pick('━', '=');
+    let mut cells = vec![(Ink::Plain, ' '); width];
+    let column = |ms: f64| (ms / wall_ms * width as f64).round().clamp(0.0, width as f64) as usize;
+    // Longest last, so that it stays complete where rounding makes waits overlap.
+    for (rank, stall) in stalls.iter().enumerate().rev() {
+        let from = column(stall.start_ms).min(width - 1);
+        let to = column(stall.end_ms).clamp(from + 1, width);
+        cells[from..to].fill((Ink::for_wait(stall.duration_ms), line));
+        if let Some(digit) = char::from_digit(rank as u32 + 1, 10) {
+            cells[from].1 = digit;
+        }
+    }
+    let mut row = Row::default();
+    for (ink, c) in cells {
+        row.push(ink, c);
+    }
+    row
+}
+
+// Waits for output
+
+pub(super) fn longest_stalls(trace: &Trace, max: usize) -> Vec<&StallEvent> {
+    let mut stalls: Vec<&StallEvent> = trace.stalls.iter().collect();
+    stalls.sort_by(|a, b| b.duration_ms.total_cmp(&a.duration_ms));
+    stalls.truncate(max);
+    stalls
+}
+
+fn stall_list(trace: &Trace, stalls: &[&StallEvent], style: Style) -> Vec<Row> {
+    if stalls.is_empty() {
+        // Nothing to say if the user asked for no stalls.
+        let none = trace.stalls.is_empty();
+        return if none { style.wrap(Ink::Dim, no_stalls_text(trace)) } else { Vec::new() };
+    }
+    let times: Vec<String> = stalls.iter().map(|s| duration(s.duration_ms)).collect();
+    let time_end = 3 + times.iter().map(|t| t.width()).max().unwrap_or(0);
+    let indent = time_end + 2;
+    let room = style.width.saturating_sub(indent);
+    let culprits: Vec<String> =
+        stalls.iter().map(|s| culprits(&s.active_processes, room * 45 / 100, style)).collect();
+    let hint_at = indent + 2 + culprits.iter().map(|c| c.width()).max().unwrap_or(0);
+
+    let mut rows = vec![Row::new(Ink::Bold, "longest waits for output")];
+    for (i, stall) in stalls.iter().enumerate() {
+        let mut row = Row::new(Ink::Dim, format!("{:<2}", i + 1));
+        row.push_right(Ink::for_wait(stall.duration_ms), &times[i], time_end);
+        row.pad_to(indent);
+        row.push(Ink::Plain, culprits[i].as_str());
+        row.pad_to(hint_at);
+        row.push(Ink::Dim, hint_text(stall, style.width.saturating_sub(hint_at)));
+        rows.push(row);
+
+        let mut row = Row::default();
+        row.pad_to(indent);
+        row.push(Ink::Dim, between(stall, room, style));
+        rows.push(row);
+    }
+    rows
+}
+
+pub(super) fn no_stalls_text(trace: &Trace) -> &'static str {
+    if trace.lines.is_empty() && trace.dropped_lines == 0 {
+        "the command printed no lines"
+    } else {
+        "no waits for output above the threshold"
+    }
+}
+
+/// `rustc · app, ld ×3, +2 more`
+pub(super) fn culprits(active: &[StallContributor], room: usize, style: Style) -> String {
+    let mut out = String::new();
+    for (i, p) in active.iter().enumerate() {
+        let separator = if i == 0 { "" } else { ", " };
+        let rest = active.len() - i;
+        let more = format!("{separator}+{rest} more");
+        // Leave room to say that some were left out.
+        let reserved = if rest > 1 { more.width() + 2 } else { 0 };
+        let used = out.width() + separator.width();
+        let most = if i == 0 { room } else { usize::MAX };
+        // In a list, the longest member of a group would read like another entry.
+        let detail = p.detail.as_deref().filter(|_| p.count == 1 || active.len() == 1);
+        let (name, suffix) = label_parts(&p.name, detail, p.count, most, style);
+        if i > 0 && used + name.width() + suffix.width() + reserved > room {
+            if out.width() + more.width() <= room {
+                out.push_str(&more);
+            }
+            break;
+        }
+        out.push_str(&format!("{separator}{name}{suffix}"));
+    }
+    if out.is_empty() {
+        out = style.cut("no process captured", room);
+    }
+    out
+}
+
+/// What kind of wait it was, in the most detailed form that fits.
+pub(super) fn hint_text(stall: &StallEvent, room: usize) -> String {
+    let busy = cores(stall.cpu_ms / stall.duration_ms);
+    let mut forms = match analyze::stall_hint(stall) {
+        StallHint::CpuBound => {
+            vec![format!("CPU-bound, about {busy} cores busy"), "CPU-bound".into()]
+        }
+        StallHint::Waiting => vec![
+            "almost no CPU used: network, disk, a lock or a sleep".into(),
+            "almost no CPU used".into(),
+            "waiting".into(),
+        ],
+        StallHint::Mixed => vec![format!("about {busy} cores busy"), "mixed".into()],
+    };
+    if stall.redraws > 0 {
+        let redraws = format!("{} in-place redraws", stall.redraws);
+        let longer: Vec<String> = forms.iter().map(|f| format!("{f}, {redraws}")).collect();
+        forms = longer.into_iter().chain(forms).collect();
+    }
+    forms.into_iter().find(|f| f.width() <= room).unwrap_or_default()
+}
+
+/// The lines around a wait.
+fn between(stall: &StallEvent, room: usize, style: Style) -> String {
+    const FRAME: usize = "between  and ".len();
+    let after = line_name(&stall.after_line, style);
+    let before = line_name(&stall.before_line, style);
+    let room = room.saturating_sub(FRAME);
+    // A short text leaves its unused half to the other one.
+    let half = room / 2;
+    let after_room = if before.width() < half { room - before.width() } else { half };
+    let after = cut_quoted(&after, after_room.max(half), style);
+    let before = cut_quoted(&before, room.saturating_sub(after.width()), style);
+    format!("between {after} and {before}")
+}
+
+/// A quoted line of output, or words for the two ends of the run.
+fn line_name(line: &str, style: Style) -> String {
+    match line {
+        "(start)" => "the start".into(),
+        "(exit)" => "the exit".into(),
+        _ => format!("\"{}\"", style.data(line, usize::MAX)),
+    }
+}
+
+/// Shorten the text between the quotes, so that the closing quote stays.
+fn cut_quoted(text: &str, room: usize, style: Style) -> String {
+    if text.width() <= room {
+        return text.to_string();
+    }
+    match text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+        Some(inner) if room > 2 => format!("\"{}\"", style.cut(inner, room - 2)),
+        _ => style.cut(text, room),
+    }
+}
+
+// Comparison
+
+fn diff_header(diff: &TraceDiff, style: Style) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if diff.same_command {
+        rows.push(Row::new(Ink::Bold, command_text(&diff.after.command, style.width, style)));
+    }
+    for (title, side) in [("before", &diff.before), ("after ", &diff.after)] {
+        let mut facts = vec![Row::new(Ink::Dim, format!("{title} {}", style.data(&side.id, 40)))];
+        facts.push(exit_fact(side));
+        if side.runs > 1 {
+            facts.push(Row::new(Ink::Plain, format!("median of {}", count(side.runs, "run"))));
+        }
+        rows.extend(style.flow(facts));
+        if !diff.same_command {
+            let command = command_text(&side.command, style.width.saturating_sub(7), style);
+            rows.push(Row::new(Ink::Plain, " ".repeat(7)).with(Ink::Bold, command));
+        }
+    }
+    rows
+}
+
+fn exit_fact(side: &Side) -> Row {
+    let ink = if side.exit_code == 0 { Ink::Plain } else { Ink::Alert };
+    Row::new(ink, exit_text(side.exit_code))
+}
+
+fn diff_wall(diff: &TraceDiff, style: Style) -> Vec<Row> {
+    let wall = Row::new(Ink::Dim, "wall time ").with(Ink::Plain, before_after(diff, style));
+    let verdict = Row::new(change_ink(&diff.wall_ms, diff.confidence), wall_verdict(&diff.wall_ms));
+    let mut rows = style.flow(vec![wall, verdict]);
+    for warning in diff_warnings(diff) {
+        rows.extend(style.wrap(Ink::Amber, &format!("warning: {warning}")));
+    }
+    rows.extend(style.wrap(Ink::Dim, &style.data(&diff.confidence_note(), usize::MAX)));
+    rows
+}
+
+fn before_after(diff: &TraceDiff, style: Style) -> String {
+    let arrow = style.pick("→", "->");
+    format!("{} {arrow} {}", duration(diff.wall_ms.before), duration(diff.wall_ms.after))
+}
+
+/// Reasons why the comparison may not mean what it seems to mean.
+pub(super) fn diff_warnings(diff: &TraceDiff) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !diff.same_command {
+        warnings.push("the two runs used different commands".to_string());
+    }
+    let (before, after) = (diff.before.exit_code, diff.after.exit_code);
+    if before != after {
+        warnings.push(format!(
+            "the exit code changed from {before} to {after}, the runs may not have done the same work"
+        ));
+    } else if after != 0 {
+        warnings.push(format!("both runs failed with {}", exit_text(after)));
+    }
+    warnings
+}
+
+/// `4.40s faster (-36.7%)`, or `no change` if the difference cannot be displayed.
+pub(super) fn wall_verdict(wall: &Delta) -> String {
+    let change = wall.change();
+    let size = duration(change.abs());
+    if size == "0ms" {
+        return "no change".into();
+    }
+    let word = if change < 0.0 { "faster" } else { "slower" };
+    match wall.percent() {
+        Some(p) => format!("{size} {word} ({})", percent_change(p)),
+        None => format!("{size} {word}"),
+    }
+}
+
+/// Green and red claim a result, so changes within the noise stay neutral.
+fn change_ink(delta: &Delta, confidence: Confidence) -> Ink {
+    match delta.change() {
+        _ if confidence == Confidence::WithinNoise => Ink::Plain,
+        c if c <= -0.5 => Ink::Green,
+        c if c >= 0.5 => Ink::Red,
+        _ => Ink::Plain,
+    }
+}
+
+/// Title, before, after and change of the whole-tree numbers.
+pub(super) fn total_rows(diff: &TraceDiff) -> Vec<[String; 4]> {
+    let percent = |d: &Delta| d.percent().map_or(String::new(), percent_change);
+    let size = |d: &Delta| [bytes(d.before.max(0.0) as u64), bytes(d.after.max(0.0) as u64)];
+    let [rss_before, rss_after] = size(&diff.peak_rss_bytes);
+    let [io_before, io_after] = size(&diff.io_bytes);
+    let (before, after) = diff.processes;
+    vec![
+        [
+            "CPU time".into(),
+            duration(diff.cpu_ms.before),
+            duration(diff.cpu_ms.after),
+            percent(&diff.cpu_ms),
+        ],
+        ["peak RSS".into(), rss_before, rss_after, percent(&diff.peak_rss_bytes)],
+        ["I/O".into(), io_before, io_after, percent(&diff.io_bytes)],
+        [
+            "processes".into(),
+            before.to_string(),
+            after.to_string(),
+            format!("{:+}", after as i64 - before as i64),
+        ],
+    ]
+}
+
+fn diff_totals(diff: &TraceDiff) -> Vec<Row> {
+    let cells = total_rows(diff);
+    let head = ["totals", "before", "after", "change"];
+    let mut ends = [0; 4];
+    let mut end = 0;
+    for (i, slot) in ends.iter_mut().enumerate() {
+        end += cells.iter().map(|c| c[i].width()).max().unwrap_or(0).max(head[i].len());
+        *slot = end;
+        end += 2;
+    }
+    let line = |cells: [&str; 4], first: Ink, others: Ink| {
+        let mut row = Row::new(first, cells[0]);
+        for (cell, end) in cells.iter().zip(ends).skip(1) {
+            row.push_right(others, cell, end);
+        }
+        row
+    };
+    let mut rows = vec![line(head, Ink::Bold, Ink::Dim)];
+    rows.extend(cells.iter().map(|c| line([&c[0], &c[1], &c[2], &c[3]], Ink::Dim, Ink::Plain)));
+    rows
+}
+
+/// Changes worth showing are at least 1% of the run and more than a few milliseconds.
+fn least_change_ms(diff: &TraceDiff) -> f64 {
+    (diff.wall_ms.before.max(diff.wall_ms.after) / 100.0).max(MIN_CHANGE_MS)
+}
+
+/// Groups worth showing. `max == 0` means no limit.
+pub(super) fn changed_groups(diff: &TraceDiff, max: usize) -> Vec<&GroupDiff> {
+    let max = if max == 0 { usize::MAX } else { max };
+    let least = least_change_ms(diff);
+    diff.groups.iter().filter(|g| g.busy_ms.change().abs() >= least).take(max).collect()
+}
+
+pub(super) fn changed_stalls(diff: &TraceDiff, max: usize) -> Vec<&StallDiff> {
+    let change = |s: &StallDiff| s.after_ms.unwrap_or(0.0) - s.before_ms.unwrap_or(0.0);
+    let least = least_change_ms(diff);
+    diff.stalls.iter().filter(|s| change(s).abs() >= least).take(max).collect()
+}
+
+pub(super) fn group_word(group: &GroupDiff) -> &'static str {
+    match group.count {
+        (0, _) => "new",
+        (_, 0) => "gone",
+        _ if group.busy_ms.change() < 0.0 => "faster",
+        _ => "slower",
+    }
+}
+
+pub(super) fn stall_word(stall: &StallDiff) -> &'static str {
+    match (stall.before_ms, stall.after_ms) {
+        (None, _) => "new",
+        (_, None) => "gone",
+        (Some(before), Some(after)) if after < before => "shorter",
+        _ => "longer",
+    }
+}
+
+/// `×17`, or `×17→16` if the number of processes changed.
+pub(super) fn group_count(group: &GroupDiff, times: char, arrow: &str) -> String {
+    match group.count {
+        (before, after) if before == 0 || after == 0 || before == after => {
+            match before.max(after) {
+                1 => String::new(),
+                n => format!(" {times}{n}"),
+            }
+        }
+        (before, after) => format!(" {times}{before}{arrow}{after}"),
+    }
+}
+
+/// One line of a comparison table.
+struct Change {
+    name: String,
+    suffix: String,
+    before: Option<f64>,
+    after: Option<f64>,
+    word: &'static str,
+}
+
+fn diff_groups(diff: &TraceDiff, max: usize, style: Style) -> Vec<Row> {
+    let groups = changed_groups(diff, max);
+    if groups.is_empty() && !diff.groups.is_empty() {
+        let least = duration(least_change_ms(diff));
+        let text = format!("no process changed its running time by {least} or more");
+        return style.wrap(Ink::Dim, &text);
+    }
+    let changes: Vec<Change> = groups
+        .into_iter()
+        .map(|g| Change {
+            name: style.data(&g.name, usize::MAX),
+            suffix: group_count(g, style.pick('×', 'x'), style.pick("→", "->")),
+            before: (g.count.0 > 0).then_some(g.busy_ms.before),
+            after: (g.count.1 > 0).then_some(g.busy_ms.after),
+            word: group_word(g),
+        })
+        .collect();
+    change_table("running time", &changes, diff.confidence, style)
+}
+
+fn diff_stalls(diff: &TraceDiff, max: usize, style: Style) -> Vec<Row> {
+    let changes: Vec<Change> = changed_stalls(diff, max)
+        .into_iter()
+        .map(|s| Change {
+            name: line_name(&s.waiting_for, style),
+            suffix: s.culprit.as_ref().map_or(String::new(), |c| {
+                format!("{}{}", style.pick(" · ", " - "), style.data(c, 24))
+            }),
+            before: s.before_ms,
+            after: s.after_ms,
+            word: stall_word(s),
+        })
+        .collect();
+    change_table("waits for output", &changes, diff.confidence, style)
+}
+
+/// Before and after values with bars on a common scale.
+fn change_table(title: &str, changes: &[Change], confidence: Confidence, style: Style) -> Vec<Row> {
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    const VALUE: usize = 7;
+    const WORD: usize = 7;
+    let bar = match style.width {
+        0..=79 => 0,
+        80..=99 => 8,
+        _ => 12,
+    };
+    let numbers = 2 * (2 + bar + VALUE) + 2 + VALUE + 1 + WORD;
+    let most = style.width.saturating_sub(numbers).clamp(title.len(), 48);
+    let widest = changes.iter().map(|c| c.name.width() + c.suffix.width()).max().unwrap_or(0);
+    let name_width = widest.clamp(title.len(), most);
+    let scale = changes.iter().flat_map(|c| [c.before, c.after]).flatten().fold(0.0, f64::max);
+
+    let side = |row: &mut Row, start: usize, ms: Option<f64>, ink: Ink| {
+        row.pad_to(start + 2);
+        if let Some(ms) = ms.filter(|_| bar > 0 && scale > 0.0) {
+            row.push(ink, solid_bar(0.0, ms / scale * bar as f64, bar, style));
+        }
+        let text = ms.map_or_else(|| style.pick("–", "-").to_string(), duration);
+        row.push_right(
+            if ms.is_some() { Ink::Plain } else { Ink::Dim },
+            &text,
+            start + 2 + bar + VALUE,
+        );
+    };
+    let after_at = name_width + 2 + bar + VALUE;
+    let change_at = after_at + 2 + bar + VALUE;
+
+    let mut head = Row::new(Ink::Bold, title);
+    head.push_right(Ink::Dim, "before", after_at);
+    head.push_right(Ink::Dim, "after", change_at);
+    head.push_right(Ink::Dim, "change", change_at + 2 + VALUE);
+    let mut rows = vec![head];
+    for change in changes {
+        let delta = Delta::new(change.before.unwrap_or(0.0), change.after.unwrap_or(0.0));
+        let ink = change_ink(&delta, confidence);
+        let name_room = name_width.saturating_sub(change.suffix.width());
+        let mut row = Row::new(Ink::Plain, cut_quoted(&change.name, name_room, style));
+        row.push(Ink::Dim, change.suffix.as_str());
+        side(&mut row, name_width, change.before, Ink::Dim);
+        side(&mut row, after_at, change.after, ink);
+        row.push_right(ink, &duration_change(delta.change()), change_at + 2 + VALUE);
+        row.push(ink, format!(" {}", change.word));
+        rows.push(row);
+    }
+    rows
+}
+
+/// Input for the tests of all text reports. Lanes are written out instead of computed, so
+/// that these tests do not depend on how traces are analysed.
+#[cfg(test)]
+pub(super) mod fixtures {
+    use super::*;
+    use crate::testdata::build_trace;
+
+    pub fn lane(name: &str, depth: usize, intervals: &[(f64, f64)]) -> Lane {
+        let start_ms = intervals.iter().map(|i| i.0).fold(f64::INFINITY, f64::min);
+        let end_ms = intervals.iter().map(|i| i.1).fold(0.0, f64::max);
+        Lane {
+            name: name.into(),
+            detail: None,
+            count: intervals.len(),
+            depth,
+            start_ms,
+            end_ms,
+            busy_ms: end_ms - start_ms,
+            cpu_ms: (end_ms - start_ms) * 0.8,
+            peak_rss_bytes: 42 << 20,
+            io_bytes: 3 << 20,
+            intervals: intervals.to_vec(),
+            still_running: false,
+        }
+    }
+
+    /// The lanes of [`build_trace`].
+    pub fn build_waterfall() -> Waterfall {
+        let crates: Vec<(f64, f64)> =
+            (0..17).map(|i| f64::from(i) * 500.0).map(|at| (2_700.0 + at, 3_900.0 + at)).collect();
+        let mut rustc = lane("rustc", 1, &crates);
+        rustc.detail = Some("app".into());
+        Waterfall {
+            lanes: vec![
+                lane("cargo", 0, &[(0.0, 12_000.0)]),
+                lane("git fetch", 1, &[(120.0, 2_600.0)]),
+                rustc,
+                lane("ld", 2, &[(10_900.0, 11_850.0)]),
+            ],
+            hidden_lanes: 0,
+            hidden_processes: 0,
+        }
+    }
+
+    /// Text that tries to break a layout, a terminal or Markdown.
+    pub const HOSTILE: [&str; 10] = [
+        "",
+        "日本語のファイル名がとても長い場合でも幅は守られる必要があります",
+        "שלום עולם קובץ ארוך מאוד עם שם עברי",
+        "👩\u{200d}🔧 ❤\u{fe0f} 🇮🇱 1\u{fe0f}\u{20e3} e\u{301}",
+        "\x1b[2J\x1b[31mred\x1b]0;title\x07 \u{9b}31m\u{7f}\u{8}",
+        "two\nlines\r\n\tand\u{2028}more\u{85}",
+        "gpj.\u{202e}exe\u{2066}x\u{2069}\u{200f}",
+        "a`b``c```d|e\\|f<script>@everyone</sub>**x**[l](u)",
+        "```\n# title\n| a | b |",
+        "averyveryveryveryveryveryveryveryveryveryveryveryveryveryveryveryveryverylongword",
+    ];
+
+    /// A trace and its lanes with `text` wherever the command has control over it.
+    pub fn hostile(text: &str) -> (Trace, Waterfall) {
+        let mut trace = build_trace();
+        trace.id = text.into();
+        trace.tool_version = text.into();
+        trace.command = vec![text.into(), "--flag".into(), text.into()];
+        trace.warnings = vec![text.into()];
+        for p in &mut trace.processes {
+            p.name = text.into();
+            p.command_line = Some(text.into());
+        }
+        for stall in &mut trace.stalls {
+            stall.after_line = text.into();
+            stall.before_line = text.into();
+            for p in &mut stall.active_processes {
+                p.name = text.into();
+                p.detail = Some(text.into());
+            }
+        }
+        let mut waterfall = build_waterfall();
+        for lane in &mut waterfall.lanes {
+            lane.name = text.into();
+            lane.detail = Some(text.into());
+        }
+        (trace, waterfall)
+    }
+
+    pub fn diff_of(name: &str) -> TraceDiff {
+        let side = |id: &str| Side {
+            id: id.into(),
+            started_at_utc: "2027-01-01T12:00:00Z".into(),
+            command: name.into(),
+            exit_code: 0,
+            runs: 1,
+            wall_range_ms: None,
+        };
+        let group = |name: &str, count, before, after| GroupDiff {
+            name: name.into(),
+            count,
+            busy_ms: Delta::new(before, after),
+            cpu_ms: Delta::default(),
+            peak_rss_bytes: Delta::default(),
+            io_bytes: Delta::default(),
+        };
+        TraceDiff {
+            before: side("20270101-120000-aaaa"),
+            after: side("20270101-121500-bbbb"),
+            same_command: true,
+            wall_ms: Delta::new(12_000.0, 7_600.0),
+            confidence: Confidence::SingleRun,
+            cpu_ms: Delta::new(30_000.0, 33_000.0),
+            peak_rss_bytes: Delta::new(1e9, 1e9),
+            io_bytes: Delta::new(0.0, 1e6),
+            processes: (20, 19),
+            groups: vec![
+                group(name, (1, 1), 12_000.0, 7_600.0),
+                group("git fetch", (1, 0), 2_480.0, 0.0),
+                group("rustc", (17, 16), 7_000.0, 9_000.0),
+                group("tiny", (1, 1), 100.0, 190.0),
+            ],
+            stalls: vec![
+                StallDiff {
+                    waiting_for: name.into(),
+                    before_ms: Some(3_590.0),
+                    after_ms: Some(1_690.0),
+                    culprit: Some(name.into()),
+                },
+                StallDiff {
+                    waiting_for: "(exit)".into(),
+                    before_ms: None,
+                    after_ms: Some(900.0),
+                    culprit: None,
+                },
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+    use crate::model::{CaptureMethod, MultiRunStats};
+    use crate::testdata::{build_trace, line, span};
+
+    fn options(width: usize) -> ReportOptions {
+        ReportOptions { width, ..ReportOptions::default() }
+    }
+
+    fn style(width: usize) -> Style {
+        Style::new(&options(width))
+    }
+
+    fn ascii(width: usize) -> Style {
+        Style::new(&ReportOptions { ascii: true, ..options(width) })
+    }
+
+    fn strip_colors(text: &str) -> String {
+        let inks = [Ink::Bold, Ink::Dim, Ink::Alert, Ink::Red, Ink::Amber, Ink::Green, Ink::Cyan];
+        let codes = inks.into_iter().filter_map(Ink::code).chain(["\x1b[0m"]);
+        codes.fold(text.to_string(), |t, code| t.replace(code, ""))
+    }
+
+    /// What must hold for every card, whatever the data and settings are.
+    fn check(step: usize, render: &dyn Fn(&ReportOptions) -> String) {
+        for width in (1..=130).step_by(step).chain([139, 140, 141, 200, 1000]) {
+            let opts = options(width);
+            let text = render(&opts);
+            assert!(text.ends_with('\n'), "{text}");
+            assert!(width < 20 || !text.contains("\n\n\n"), "{text}");
+            for line in text.lines() {
+                assert!(line.width() <= width.min(MAX_WIDTH), "{width}: {line:?}");
+                assert_eq!(line, line.trim_end(), "trailing space");
+                let forbidden = |c: char| {
+                    c.is_control() || matches!(c, '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                };
+                assert!(!line.contains(forbidden), "{line:?}");
+            }
+            let colored = render(&ReportOptions { color: true, ..opts.clone() });
+            assert_eq!(strip_colors(&colored), text, "colour must not change the layout");
+            let ascii = render(&ReportOptions { ascii: true, ..opts });
+            assert!(ascii.is_ascii(), "{ascii}");
+            assert!(ascii.lines().all(|l| l.len() <= width), "{ascii}");
+        }
+    }
+
+    #[test]
+    fn cards_fit_every_width_with_any_text() {
+        let build = build_trace();
+        check(1, &|opts| card(&build, &build_waterfall(), opts));
+        check(1, &|opts| report(&build, opts));
+        check(1, &|opts| diff_report(&diff_of("cargo build"), opts));
+        for text in HOSTILE {
+            let (trace, waterfall) = hostile(text);
+            check(3, &|opts| card(&trace, &waterfall, opts));
+            check(20, &|opts| report(&trace, opts));
+            let mut diff = diff_of(text);
+            check(3, &|opts| diff_report(&diff, opts));
+            diff.same_command = false;
+            check(20, &|opts| diff_report(&diff, opts));
+        }
+    }
+
+    #[test]
+    fn card_states_the_facts() {
+        let text = card(&build_trace(), &build_waterfall(), &options(100));
+        for fact in [
+            "cargo build",
+            "exit 0 in 12.0s",
+            "20 processes",
+            " of 16 cores)",
+            "peak RSS 812 MB (largest process)",
+            "logical I/O",
+            "├ git fetch",
+            "└ rustc ×17 · app, …",
+            "  └ ld",
+            "3.59s  rustc · app",
+            "between \"Compiling app v0.1.0\" and \"Finished `dev` profile in 11.98s\"",
+            "captured by win32-job-iocp (exact)",
+            "run 20270101-120000-aaaa",
+        ] {
+            assert!(text.contains(fact), "{fact:?} is missing in\n{text}");
+        }
+        assert!(!text.contains("polling") && !text.contains("not shown"));
+    }
+
+    #[test]
+    fn unusual_outcomes_are_explicit() {
+        let mut trace = build_trace();
+        trace.exit_code = 101;
+        trace.capture_method = CaptureMethod::LinuxProcfsPoll;
+        trace.dropped_lines = 7;
+        trace.warnings = vec!["something odd".into()];
+        trace.multi_run = Some(MultiRunStats {
+            runs: 5,
+            warmup: 1,
+            wall_ms_samples: vec![12_000.0; 5],
+            median_ms: 12_100.0,
+            min_ms: 11_800.0,
+            max_ms: 13_100.0,
+        });
+        let waterfall = Waterfall { hidden_lanes: 1, hidden_processes: 7, ..build_waterfall() };
+        let text = card(&trace, &waterfall, &ReportOptions { color: true, ..options(120) });
+        assert!(text.contains("\x1b[1;31mfailed with exit 101\x1b[0m after 12.0s"), "{text}");
+        let text = strip_colors(&text);
+        for fact in [
+            "5 runs after 1 warmup run: median 12.1s, 11.8s to 13.1s.",
+            "1 more lane (7 processes) not shown, --top 0 shows all",
+            "warning: something odd",
+            "7 lines of output not recorded",
+            "very short-lived ones can be missed",
+        ] {
+            assert!(text.contains(fact), "{fact:?} is missing in\n{text}");
+        }
+        trace.interrupted = true;
+        assert!(card(&trace, &waterfall, &options(100)).contains("interrupted after 12.0s"));
+    }
+
+    #[test]
+    fn exit_codes() {
+        for (code, want) in [
+            (0, "exit 0"),
+            (101, "exit 101"),
+            (-1, "exit -1"),
+            (-1073741819, "exit 0xC0000005"),
+            (i32::MIN, "exit 0x80000000"),
+        ] {
+            assert_eq!(exit_text(code), want);
+        }
+    }
+
+    #[test]
+    fn small_runs_get_small_cards() {
+        let mut trace = build_trace();
+        trace.processes = vec![span(1, None, "true", 0.0, 12.0)];
+        trace.lines = vec![line(5.0, 5.0, "ok")];
+        trace.stalls.clear();
+        trace.wall_ms = 12.0;
+        trace.total_cpu_ms = 9.0;
+        let one =
+            Waterfall { lanes: vec![lane("true", 0, &[(0.0, 12.0)])], ..Waterfall::default() };
+        let text = card(&trace, &one, &options(100));
+        assert_eq!(text.lines().count(), 6, "{text}");
+        assert!(text.contains("no waits for output above the threshold"), "{text}");
+        assert!(!text.contains("waterfall") && !text.contains("longest"), "{text}");
+        assert!(text.contains("CPU 9ms  ·  "), "{text}");
+
+        trace.processes.clear();
+        trace.lines.clear();
+        trace.wall_ms = 0.0;
+        trace.total_cpu_ms = 0.0;
+        trace.peak_rss_bytes = 0;
+        let text = card(&trace, &Waterfall::default(), &options(100));
+        assert_eq!(text.lines().count(), 6, "{text}");
+        assert!(text.contains("0 processes  ·  CPU 0ms  ·  logical I/O"), "{text}");
+        assert!(text.contains("the command printed no lines"), "{text}");
+    }
+
+    #[test]
+    fn stalls_are_cut_to_the_longest() {
+        let mut trace = build_trace();
+        trace.stalls.reverse();
+        let one = ReportOptions { max_stalls: 1, ..options(100) };
+        let text = card(&trace, &build_waterfall(), &one);
+        assert!(text.contains("1  3.59s") && !text.contains("2.54s"), "{text}");
+        let none = ReportOptions { max_stalls: 0, ..options(100) };
+        let text = card(&trace, &build_waterfall(), &none);
+        assert!(!text.contains("waits"), "{text}");
+    }
+
+    #[test]
+    fn columns_depend_on_the_width() {
+        let head = |width| {
+            let rows = chart(12_000.0, &build_waterfall(), &[], style(width));
+            rows[0].render(style(width))
+        };
+        assert!(head(140).contains("I/O") && head(140).contains("peak RSS"));
+        assert!(!head(100).contains("I/O") && head(100).contains("peak RSS"));
+        assert!(!head(80).contains("peak RSS") && head(80).contains("CPU"));
+        assert!(!head(79).contains("CPU") && head(79).contains("12s"));
+        assert!(!head(20).contains("0s") && head(20).contains("wall"));
+    }
+
+    #[test]
+    fn bars_have_fine_edges() {
+        for (from, to, want) in [
+            (0.0, 4.0, "████"),
+            (0.0, 2.5, "██▌ "),
+            (0.5, 2.0, "▐█  "),
+            (0.9, 1.1, "▕▏  "),
+            (1.1, 1.2, " ▏  "),
+            (1.8, 1.95, " ▕  "),
+            (3.999, 4.0, "   ▏"),
+            (4.0, 4.0, "   ▏"),
+            (9.0, 99.0, "   ▏"),
+            (-5.0, 1.0, "█   "),
+            (3.0, 1.0, "   ▏"),
+            (f64::NAN, f64::NAN, "▏   "),
+        ] {
+            assert_eq!(solid_bar(from, to, 4, style(80)), want, "{from} to {to}");
+        }
+        assert_eq!(solid_bar(0.4, 2.6, 4, ascii(80)), "### ");
+        assert_eq!(solid_bar(2.0, 2.0, 4, ascii(80)), "  # ");
+        assert_eq!(solid_bar(0.0, 1.0, 0, style(80)), "");
+    }
+
+    #[test]
+    fn folded_lanes_are_shaded() {
+        let density = [0.0, 0.01, 0.3, 0.6, 1.0, f32::NAN];
+        assert_eq!(shaded_bar(&density, 0, style(80)), " ░▒▓█ ");
+        assert_eq!(shaded_bar(&density, 0, ascii(80)), " .-+# ");
+        assert_eq!(shaded_bar(&[0.0; 4], 2, style(80)), "  ░ ");
+    }
+
+    #[test]
+    fn axis_labels_are_round_and_apart() {
+        assert_eq!(axis(12_000.0, 40), "0s        3s        6s        9s     12s");
+        assert_eq!(axis(1_000.0, 30), "0s             500ms        1s");
+        assert_eq!(axis(1_500.0, 30), "0s        500ms     1s    1.5s");
+        assert_eq!(axis(5_400_000.0, 30), "0s        30m       1h   1h30m");
+        for width in MIN_CHART_WIDTH..120 {
+            for wall in [0.3, 7.0, 999.0, 1_234.5, 59_999.0, 3.7e6, 9e7, 1e12] {
+                let line = axis(wall, width);
+                assert!(line.starts_with("0s") && line.len() <= width, "{wall} {width}: {line:?}");
+                let labels = line.split_whitespace().count();
+                assert!(labels <= width / 5, "{wall} {width}: {line:?}");
+                assert!(labels > 1 || width < 30 || wall < 1.0, "{wall} {width}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tree_lines_connect_siblings() {
+        let lanes: Vec<Lane> = [0, 1, 2, 2, 1, 2, 0].map(|d| lane("x", d, &[(0.0, 1.0)])).into();
+        let want = ["", "├ ", "│ ├ ", "│ └ ", "└ ", "  └ ", ""];
+        assert_eq!(tree_prefixes(&lanes, style(140)), want);
+        let deep: Vec<Lane> = (0..30).map(|d| lane("x", d, &[(0.0, 1.0)])).collect();
+        let deepest = tree_prefixes(&deep, style(80)).pop().unwrap();
+        assert_eq!(deepest, "…         └ ");
+    }
+
+    #[test]
+    fn labels_keep_the_count_longest() {
+        let label = |count, room| {
+            let (name, rest) = label_parts("rustc", Some("serde_json"), count, room, style(80));
+            name + &rest
+        };
+        assert_eq!(label(1, 40), "rustc · serde_json");
+        assert_eq!(label(17, 40), "rustc ×17 · serde_json, …");
+        assert_eq!(label(17, 20), "rustc ×17 · serde_j…");
+        assert_eq!(label(17, 12), "rustc ×17");
+        assert_eq!(label(17, 7), "ru… ×17");
+    }
+
+    #[test]
+    fn only_lanes_that_do_work_stand_out() {
+        let lanes = [
+            lane("npm", 0, &[(0.0, 1000.0)]),
+            lane("cmd", 1, &[(0.0, 1000.0)]),
+            lane("node", 2, &[(10.0, 990.0)]),
+            lane("git", 3, &[(0.0, 250.0)]),
+            lane("sh", 3, &[(0.0, 10.0)]),
+        ];
+        let inks: Vec<Ink> = (0..lanes.len()).map(|i| lane_ink(&lanes, i, 1000.0)).collect();
+        assert_eq!(inks, [Ink::Dim, Ink::Dim, Ink::Red, Ink::Amber, Ink::Cyan]);
+    }
+
+    #[test]
+    fn culprits_are_cut_with_a_count() {
+        let active: Vec<StallContributor> = [("rustc", 16), ("link", 1), ("git", 1)]
+            .map(|(name, count)| StallContributor {
+                name: name.into(),
+                detail: Some("x".into()),
+                count,
+                overlap_ms: 1.0,
+                cpu_ms: 1.0,
+            })
+            .into();
+        assert_eq!(culprits(&active, 60, style(80)), "rustc ×16, link · x, git · x");
+        assert_eq!(culprits(&active, 27, style(80)), "rustc ×16, +2 more");
+        assert_eq!(culprits(&active[..1], 60, style(80)), "rustc ×16 · x, …");
+        assert_eq!(culprits(&[], 60, style(80)), "no process captured");
+    }
+
+    #[test]
+    fn lines_around_a_wait_share_the_room() {
+        let mut stall = build_trace().stalls[0].clone();
+        stall.before_line = "ok".into();
+        stall.after_line = "a rather long line of output".into();
+        assert_eq!(between(&stall, 40, style(80)), "between \"a rather long line o…\" and \"ok\"");
+        stall.after_line = "(start)".into();
+        assert_eq!(between(&stall, 40, style(80)), "between the start and \"ok\"");
+        stall.before_line = "(exit)".into();
+        assert_eq!(between(&stall, 40, style(80)), "between the start and the exit");
+    }
+
+    #[test]
+    fn right_to_left_names_do_not_reorder_the_numbers() {
+        let (trace, waterfall) = hostile("שלום");
+        let text = card(&trace, &waterfall, &options(100));
+        assert!(text.contains("└ שלום\u{200E}"), "{text}");
+    }
+
+    #[test]
+    fn diff_names_the_direction() {
+        let mut diff = diff_of("cargo build");
+        let text = diff_report(&diff, &options(100));
+        for fact in [
+            "before 20270101-120000-aaaa",
+            "after  20270101-121500-bbbb",
+            "12.0s → 7.60s",
+            "4.40s faster (-36.7%)",
+            "-2.48s gone",
+            "rustc ×17→16",
+            "+2.00s slower",
+            "-1.90s shorter",
+            "+900ms new",
+        ] {
+            assert!(text.contains(fact), "{fact:?} is missing in\n{text}");
+        }
+        assert_eq!(text.matches("cargo build").count(), 4, "{text}");
+        assert!(!text.contains("tiny") && !text.contains("warning"), "{text}");
+
+        diff.wall_ms = Delta::new(7_600.0, 12_000.0);
+        diff.after.exit_code = 2;
+        diff.after.command = "cargo test".into();
+        diff.same_command = false;
+        let text = diff_report(&diff, &options(200));
+        assert!(text.contains("4.40s slower (+57.9%)"), "{text}");
+        assert!(text.contains("warning: the two runs used different commands"), "{text}");
+        assert!(text.contains("warning: the exit code changed from 0 to 2"), "{text}");
+        assert!(text.contains("       cargo test"), "{text}");
+    }
+
+    #[test]
+    fn changes_within_the_noise_have_no_colour() {
+        let mut diff = diff_of("cargo build");
+        let color = ReportOptions { color: true, ..options(100) };
+        assert!(diff_report(&diff, &color).contains("\x1b[32m4.40s faster"));
+        diff.confidence = Confidence::WithinNoise;
+        let text = diff_report(&diff, &color);
+        assert!(!text.contains("\x1b[32m") && !text.contains("\x1b[31m"), "{text}");
+    }
+
+    #[test]
+    fn limits_and_noise_of_change_lists() {
+        let mut diff = diff_of("x");
+        assert_eq!(changed_groups(&diff, 0).len(), 3);
+        assert_eq!(changed_groups(&diff, 2).len(), 2);
+        assert_eq!(changed_stalls(&diff, 5).len(), 2);
+        assert_eq!(changed_stalls(&diff, 0).len(), 0);
+        diff.groups.retain(|g| g.name == "tiny");
+        diff.stalls.clear();
+        let text = diff_report(&diff, &options(100));
+        assert!(text.contains("no process changed its running time by 120ms or more"), "{text}");
+        assert!(!text.contains("waits for output"), "{text}");
+    }
 }

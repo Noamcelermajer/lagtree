@@ -68,6 +68,7 @@ pub struct ProcessSpan {
 }
 
 impl ProcessSpan {
+    #[cfg(test)]
     pub fn duration_ms(&self) -> f64 {
         (self.end_ms - self.start_ms).max(0.0)
     }

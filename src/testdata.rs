@@ -133,7 +133,7 @@ pub fn faster_build_trace() -> Trace {
     t.wall_ms = 7_600.0;
     t.processes.retain(|p| p.name != "git");
     for p in &mut t.processes {
-        p.start_ms = (p.start_ms - 2_500.0).max(0.0);
+        p.start_ms = (p.start_ms - 2_500.0).clamp(0.0, 6_600.0);
         p.end_ms = (p.end_ms - 2_500.0).clamp(p.start_ms, 7_500.0);
         p.cpu_user_ms = p.duration_ms() * 0.7;
         p.cpu_kernel_ms = p.duration_ms() * 0.1;
@@ -152,4 +152,93 @@ pub fn faster_build_trace() -> Trace {
     t.stalls[0].duration_ms = 1_690.0;
     t.stalls[0].before_line = "Finished `dev` profile in 7.58s".into();
     t
+}
+
+/// Tiny deterministic generator for randomised tests (xorshift64*).
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// Uniform enough in `0..n`, and 0 for `n == 0`.
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() >> 16) as usize % n.max(1)
+    }
+
+    /// In `0.0..1.0`.
+    pub fn unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// A random trace. With `broken`, it also contains what only a damaged or hand-edited
+/// file can contain: duplicate ids, cycles, unknown parents and values out of range.
+pub fn random_trace(seed: u64, broken: bool) -> Trace {
+    const NAMES: [&str; 6] = ["rustc", "ld", "sh", "conhost.exe", "git", "cc"];
+    let mut rng = Rng::new(seed);
+    let wall = if broken && rng.below(8) == 0 { 0.0 } else { 1.0 + rng.unit() * 20_000.0 };
+
+    let count = rng.below(60);
+    let mut processes = Vec::new();
+    for i in 0..count as u64 {
+        let start = if i == 0 { 0.0 } else { rng.unit() * wall };
+        let end = if i == 0 { wall } else { start + rng.unit() * (wall - start) };
+        let parent = (i > 0).then(|| rng.below(i as usize) as u64 + 1);
+        let mut p = span(i + 1, parent, NAMES[rng.below(NAMES.len())], start, end);
+        p.cpu_user_ms *= rng.unit() * 2.0;
+        p.exited = rng.below(10) > 0;
+        if broken {
+            match rng.below(12) {
+                0 => p.id = rng.below(count) as u64,
+                1 => p.parent_id = Some(rng.below(count + 5) as u64),
+                2 => p.parent_id = None,
+                3 => p.start_ms = f64::NAN,
+                4 => p.end_ms = f64::INFINITY,
+                5 => std::mem::swap(&mut p.start_ms, &mut p.end_ms),
+                6 => p.cpu_user_ms = f64::NAN,
+                7 => p.start_ms = -500.0,
+                _ => {}
+            }
+        }
+        processes.push(p);
+    }
+
+    let mut lines = Vec::new();
+    let mut ts = 0.0;
+    while lines.len() < 200 {
+        let delta = rng.unit() * rng.unit() * wall / 8.0;
+        ts += delta;
+        if ts > wall {
+            break;
+        }
+        let text = ["", "  ", "Compiling x", "warning: unused", "12% done"][rng.below(5)];
+        let mut l = line(ts, delta, text);
+        l.redraws = rng.below(3) as u32;
+        if broken {
+            match rng.below(20) {
+                0 => l.delta_ms = f64::NAN,
+                1 => l.delta_ms = ts * 3.0 + 1.0,
+                2 => l.ts_ms = wall * 2.0,
+                3 => l.ts_ms = -1.0,
+                _ => {}
+            }
+        }
+        lines.push(l);
+    }
+
+    let mut trace = build_trace();
+    trace.wall_ms = wall;
+    trace.processes = processes;
+    trace.lines = lines;
+    trace.stalls = Vec::new();
+    trace
 }

@@ -1,0 +1,44 @@
+[package]
+name = "lagtree"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Wrap any slow command for live heat-mapped line-timing gutters, a subprocess Gantt waterfall, causal stall attribution, and PR-ready MD/SVG diffs"
+license = "MIT"
+repository = "https://github.com/Noamcelermajer/lagtree"
+readme = "README.md"
+keywords = ["profiler", "cli", "gantt", "performance", "timing"]
+categories = ["command-line-utilities", "development-tools::profiling"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-width = "0.2"
+vt100 = "0.18"
+directories = "6.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Threading",
+    "Wdk_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

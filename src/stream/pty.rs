@@ -56,6 +56,8 @@ const MIN_ROWS: u16 = 5;
 const MIN_COLS: u16 = 20;
 /// Lines do not have that many blanks in the middle, see [`PtyTracker::line_ends_here`].
 const BLANK_END: u16 = 20;
+/// The same for lines that were hidden by a progress pane. Nothing else ends them.
+const BLANK_END_IN_PANE: u16 = 2;
 /// Silence after which text that follows a full row is a new line. The row was printed in one
 /// go if it took less than that.
 const LINE_PAUSE_MS: f64 = 50.0;
@@ -68,6 +70,8 @@ struct Row {
     plain: String,
     ansi: String,
     width: u16,
+    /// Filled up to the edge with a background colour, as PowerShell shows its progress.
+    is_pane: bool,
     /// The text continues in the row below.
     wraps: bool,
     /// When the content last changed.
@@ -95,6 +99,11 @@ struct Row {
 impl Row {
     fn is_blank(&self) -> bool {
         self.ansi.is_empty()
+    }
+
+    /// Coloured blanks are no text.
+    fn text_is_blank(&self) -> bool {
+        self.plain.trim_end().is_empty()
     }
 
     /// The last text the row had. Coloured blanks are none.
@@ -134,6 +143,7 @@ struct RowContent {
     plain: String,
     ansi: String,
     width: u16,
+    is_pane: bool,
 }
 
 struct ScreenRow {
@@ -403,6 +413,11 @@ pub(crate) struct PtyTracker {
     burst_ms: f64,
     /// The cursor was sent to where other text is, and that is being overwritten.
     paints_over: bool,
+    /// A row of a pane was seen since the newest line was recorded.
+    pane: bool,
+    /// What is printed now can come back from under a pane.
+    over_pane: bool,
+    pane_gone_ms: f64,
     last_clear_ms: f64,
 }
 
@@ -457,6 +472,9 @@ impl PtyTracker {
             burst: 0,
             burst_ms: 0.0,
             paints_over: false,
+            pane: false,
+            over_pane: false,
+            pane_gone_ms: f64::NEG_INFINITY,
             last_clear_ms: f64::NEG_INFINITY,
         }
     }
@@ -530,7 +548,11 @@ impl PtyTracker {
         self.feed(unseen);
         if landed {
             let screen = self.parser.screen();
-            self.paints_over = !is_blank_from(screen, screen.cursor_position().0, 0);
+            let row = screen.cursor_position().0;
+            // A pane can have been erased a moment ago.
+            self.over_pane = now_ms - self.pane_gone_ms < LINE_PAUSE_MS
+                || self.rows.iter().any(|row| row.is_pane);
+            self.paints_over = self.over_pane || !is_blank_from(screen, row, 0);
         }
         if self.repaint == Repaint::None && self.line_ends_here(paused, before) {
             self.end_row();
@@ -555,8 +577,9 @@ impl PtyTracker {
         // Lines that come back from under a progress bar are painted in one go, with blanks
         // up to the edge.
         let r = usize::from(row) + self.parser.callbacks().scrolled.len();
+        let blank_end = if self.over_pane { BLANK_END_IN_PANE } else { BLANK_END };
         self.paints_over
-            && (is_blank_from(screen, row, self.cols - BLANK_END.min(self.cols / 2))
+            && (is_blank_from(screen, row, self.cols - blank_end.min(self.cols / 2))
                 || self.rows.get(r).is_some_and(|row| row.ended_with(&text)))
     }
 
@@ -567,6 +590,31 @@ impl PtyTracker {
         let before = self.parser.screen().cursor_position().1;
         self.feed(character);
         !self.scanner.no_wrap && self.parser.screen().cursor_position().1 < before
+    }
+
+    /// A full-screen program has sent this, and the emulator has seen it. The real terminal
+    /// is wider, so it would push text past the program's right edge, or go there itself.
+    /// Returns what it has to receive before and after it.
+    fn keep_in_alt(&self, seq: &[u8]) -> (String, String) {
+        let col = self.parser.screen().cursor_position().1;
+        let Some((last, body)) = seq.split_last() else { return Default::default() };
+        let body = body.strip_prefix(b"\x1b[").unwrap_or(body);
+        if !body.iter().all(|b| matches!(b, b'0'..=b'9' | b';')) {
+            return Default::default();
+        }
+        match last {
+            b'@' if col < self.cols => {
+                let count = std::str::from_utf8(body).ok().and_then(|n| n.parse().ok());
+                let n = count.unwrap_or(1).clamp(1, self.cols - col);
+                // Make room first, so that nothing beyond the edge moves.
+                let from = self.cols - n + 1;
+                (format!("\x1b[{from}G\x1b[{n}P\x1b[{}G", col + 1), String::new())
+            }
+            b'\t' | b'C' | b'G' | b'`' | b'H' | b'f' if col + 1 >= self.cols => {
+                (String::new(), format!("\x1b[{}G", self.cols))
+            }
+            _ => Default::default(),
+        }
     }
 
     fn cursor_row(&self) -> u16 {
@@ -595,6 +643,7 @@ impl PtyTracker {
     /// Take over what has changed on the emulated screen.
     fn read_screen(&mut self, now_ms: f64, out: &mut String) {
         self.unsynced = false;
+        self.discard_erased(now_ms);
         let jumped = std::mem::take(&mut self.scanner.jumped) || self.scanner.region;
 
         // A status line occupies an empty row; make sure it is painted over.
@@ -616,6 +665,38 @@ impl PtyTracker {
         let from = if jumped { 0 } else { self.cursor_abs.saturating_sub(self.base) as u16 };
         let to = if jumped { self.rows.len() as u16 } else { self.cursor_row() + 1 };
         self.read_rows(from, to, now_ms);
+    }
+
+    /// Rows that were erased together with the last change of a row above them are no lines
+    /// any more: a list became shorter, or something else is shown in its place. What the
+    /// newest line that is left was waited for goes to it. Waits a moment, because frames
+    /// can be erased before they are drawn again.
+    fn discard_erased(&mut self, now_ms: f64) {
+        let Some(last) = self.rows.iter().rposition(|row| !row.text_is_blank()) else { return };
+        let (Some(id), changed_ms) = (self.rows[last].line, self.rows[last].changed_ms) else {
+            return;
+        };
+        let erased: Vec<LineId> = (self.rows.iter().skip(last + 1))
+            .filter(|row| row.committed && !row.erased.trim_end().is_empty())
+            .filter(|row| {
+                row.blanked_ms.is_some_and(|ms| ms <= changed_ms && now_ms - ms > REDRAW_WINDOW_MS)
+            })
+            .filter_map(|row| row.line.filter(|&line| line > id))
+            // An empty line can have been printed where something was erased.
+            .filter(|&line| self.rec.has_text(line))
+            .collect();
+        if erased.is_empty() {
+            return;
+        }
+        for row in self.rows.iter_mut().skip(last + 1) {
+            if row.line.is_some_and(|line| erased.contains(&line)) {
+                *row = Row { dirty: true, ..Row::default() };
+            }
+        }
+        for line in erased {
+            self.rec.discard(line);
+        }
+        self.touch(id, changed_ms);
     }
 
     /// The cursor was in a line and is below it now, and something else is shown there. The
@@ -776,8 +857,12 @@ impl PtyTracker {
     }
 
     /// The newest line is what it was before something else covered it, so nobody has
-    /// waited for it since.
+    /// waited for it since. Only a pane covers lines, an animation can also end with the
+    /// text it began with.
     fn uncover(&mut self) {
+        if !std::mem::take(&mut self.pane) {
+            return;
+        }
         if let Some((id, delta)) = self.rec.uncover() {
             self.set_delta(id, delta);
         }
@@ -802,6 +887,9 @@ impl PtyTracker {
     /// Returns whether the text is another one, and not the old one drawn again.
     fn set_content(&mut self, row: &mut Row, content: RowContent, now_ms: f64) -> bool {
         let text = content.plain.trim_end();
+        if row.is_pane {
+            self.pane_gone_ms = now_ms;
+        }
         let new_text = !text.is_empty() && text != row.text();
         let replaced = !row.is_blank() && !text.starts_with(row.plain.trim_end());
         if row.committed {
@@ -829,6 +917,8 @@ impl PtyTracker {
         row.plain = content.plain;
         row.ansi = content.ansi;
         row.width = content.width;
+        row.is_pane = content.is_pane;
+        self.pane |= row.is_pane;
         row.changed_ms = now_ms;
         row.dirty = true;
         new_text
@@ -1013,7 +1103,7 @@ impl PtyTracker {
     /// The child clears the screen. Keep what it printed so far and continue below it,
     /// unless it clears constantly to draw frames.
     fn clear_screen(&mut self, now_ms: f64) {
-        let Some(last) = self.rows.iter().rposition(|r| !r.is_blank()) else {
+        let Some(last) = self.rows.iter().rposition(|r| !r.text_is_blank()) else {
             return;
         };
         let frames = now_ms - self.last_clear_ms < CLEAR_INTERVAL_MS;
@@ -1135,13 +1225,15 @@ impl PtyTracker {
                 }
             }
         }
+        let first_text = texts.iter().position(|t| !t.trim_end().is_empty()).unwrap_or(usize::MAX);
         let same_line = texts[cursor_line].trim_end() == open.plain.trim_end();
         let mut previous = usize::MAX;
         self.rows = (contents.into_iter().zip(&line_of).enumerate())
             .map(|(r, (row, &l))| {
                 let cont = std::mem::replace(&mut previous, l) == l;
                 let blank = row.content.ansi.is_empty();
-                let committed = l < first_new;
+                // Blank rows above the first text come from a repaint for a larger screen.
+                let committed = l < first_new || (r < gone && known.is_empty() && l < first_text);
                 // The record of a line must not be replaced by the rest of it.
                 let known =
                     old_line(l).filter(|k| l > 0 || !k.ends_with(&texts[0]) || k.is(&texts[0]));
@@ -1149,6 +1241,7 @@ impl PtyTracker {
                     plain: row.content.plain,
                     ansi: row.content.ansi,
                     width: row.content.width,
+                    is_pane: row.content.is_pane,
                     wraps: row.wraps,
                     committed,
                     cont: committed && cont,
@@ -1427,8 +1520,13 @@ impl OutputHandler for PtyTracker {
             }
             let seq = match self.scanner.step(b) {
                 Step::Hold => continue,
-                Step::Text | Step::Payload if self.is_raw() => {
+                step @ (Step::Text | Step::Payload) if self.is_raw() => {
                     raw.push(b);
+                    if step == Step::Text && b == b'\t' && self.alt && self.gutter > 0 {
+                        self.feed(&chunk[fed..=i]);
+                        fed = i + 1;
+                        raw.extend_from_slice(self.keep_in_alt(b"\t").1.as_bytes());
+                    }
                     continue;
                 }
                 Step::Payload => continue,
@@ -1537,7 +1635,15 @@ impl OutputHandler for PtyTracker {
             }
             if forward {
                 self.leftovers.track(self.scanner.sequence());
+                let (mut before, mut after) = (String::new(), String::new());
+                if self.alt && self.gutter > 0 && seq == Seq::Other {
+                    self.feed(&chunk[fed..end]);
+                    fed = end;
+                    (before, after) = self.keep_in_alt(self.scanner.sequence());
+                }
+                raw.extend_from_slice(before.as_bytes());
                 raw.extend_from_slice(self.scanner.held());
+                raw.extend_from_slice(after.as_bytes());
             } else if self.sink.display == Display::Live && !self.alt {
                 let undo = self.leftovers.settle(self.scanner.sequence());
                 self.sink.write(undo.as_bytes());
@@ -1614,9 +1720,11 @@ impl OutputHandler for PtyTracker {
         }
         self.end_repaint(now_ms);
         self.sync(now_ms);
+        self.discard_erased(f64::INFINITY);
         self.uncover();
         let mut out = String::new();
-        let last = self.rows.iter().rposition(|r| !r.is_blank());
+        // Blank rows at the end are none, whatever colour they have.
+        let last = self.rows.iter().rposition(|r| !r.text_is_blank());
         if let Some(last) = last {
             self.close_rows(last, now_ms, &mut out);
         }
@@ -1625,7 +1733,7 @@ impl OutputHandler for PtyTracker {
                 // Leave the cursor at the start of the first free row.
                 let end = self.base + last.map_or(0, |l| l as u64 + 1);
                 self.move_to(end.max(self.outer_floor), &mut out);
-                out.push('\r');
+                out.push_str("\r\x1b[J");
                 self.modes.transition(&Modes::DEFAULT, &mut out);
                 self.modes = Modes::DEFAULT;
             }
@@ -1769,7 +1877,10 @@ fn extract_row(screen: &vt100::Screen, row: u16, wraps: bool) -> RowContent {
     }
     plain.truncate(keep_plain);
     ansi.truncate(keep_ansi);
-    RowContent { plain, ansi, width: keep_width }
+    let last = screen.cell(row, screen.size().1.get() - 1);
+    let is_pane = plain.ends_with(' ')
+        && last.is_some_and(|cell| is_visible(cell) && cell.bgcolor() != vt100::Color::Default);
+    RowContent { plain, ansi, width: keep_width, is_pane }
 }
 
 /// SGR parameters of a cell, each with a leading `;`. Empty for an unstyled cell.

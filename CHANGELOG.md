@@ -24,7 +24,11 @@ First release. `lagtree -- <command>` runs a command, shows where its time goes 
 - Output that background processes print after the command has exited is not shown, and they can fail when they write more.
 - lagtree redraws the output of a pseudo terminal itself to add the gutter. Hyperlinks and strikethrough are dropped, on Windows window titles too except those of full-screen programs, and on Linux and macOS line drawing characters and the no-wrap mode are not supported. `--pipe` passes the output through unchanged; the order between stdout and stderr is kept if both go to the same place.
 - In a pseudo terminal on Windows, lines hidden under a PowerShell progress pane get the time at which they become visible, and resizing the window while such a pane is open can garble the recorded lines. If a program prints exactly one full row at once and then pauses, the row counts as a line of its own.
+- Upper rows of a list that is redrawn in place keep the time of their first frame. If several lines are printed at once where such a list was, the last of them gets the wait.
+- If the window is resized while a full-screen program such as an editor is open, the first line printed after it can be recorded as part of a long line above it, or after an empty line.
 - On macOS, CPU time, memory and I/O of processes of other users, such as `sudo` and what it starts, are unknown. The report marks them.
+- On Windows, everything that the command starts stays in one job object, so that no process is missed. A program that insists on starting a process outside of it (`CREATE_BREAKAWAY_FROM_JOB`) gets "access denied".
+- On Windows without a pseudo terminal, Ctrl+C within about a tenth of a second after the start can be lost. Press it again.
 - Commands with arguments that are not valid Unicode are refused.
 - Work that is handed to a program outside the process tree, such as a build server or container daemon that was already running, does not show up.
 - The CPU time within a stall, and the shading of the bars, come from samples taken about every 50 ms. Both are rough for very short waits and processes.

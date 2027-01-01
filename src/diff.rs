@@ -266,7 +266,7 @@ fn diff_groups(before: &Trace, after: &Trace) -> Vec<GroupDiff> {
         .into_iter()
         .map(|(name, [before, after])| {
             let own = |side: &Option<NamedLane>| side.as_ref().map_or(0.0, |n| n.own_ms);
-            let own_change = (own(&after) - own(&before)).abs();
+            let own_change = own(&after) - own(&before);
             let only_waited = before.iter().chain(&after).all(|n| n.only_waited);
             let (before, after) = (before.map(|b| b.lane), after.map(|a| a.lane));
             let delta = |value: fn(&Lane) -> f64| {
@@ -274,6 +274,8 @@ fn diff_groups(before: &Trace, after: &Trace) -> Vec<GroupDiff> {
             };
             let count = |lane: &Option<Lane>| lane.as_ref().map_or(0, |l| l.count);
             let busy_ms = delta(|l| l.busy_ms);
+            // Own time that changed the other way explains nothing.
+            let explained = own_change * busy_ms.change().signum();
             GroupDiff {
                 name,
                 count: BeforeAfter::new(count(&before), count(&after)),
@@ -282,7 +284,7 @@ fn diff_groups(before: &Trace, after: &Trace) -> Vec<GroupDiff> {
                 peak_rss_bytes: delta(|l| l.peak_rss_bytes as f64),
                 io_bytes: delta(|l| l.io_bytes as f64),
                 only_waited: only_waited
-                    && own_change <= (busy_ms.change().abs() / 2.0).max(MIN_CHANGE_MS),
+                    && explained <= (busy_ms.change().abs() / 2.0).max(MIN_CHANGE_MS),
             }
         })
         .collect();
@@ -715,7 +717,12 @@ mod tests {
         assert_eq!(changes(run(50.0, 1_000.0), run(58.0, 1_004.0)), [(step.clone(), true)]);
         let mut names = changes(run(50.0, 1_000.0), run(80.0, 1_200.0));
         names.sort();
-        assert_eq!(names, [(cc, false), (step, true)]);
+        assert_eq!(names, [(cc.clone(), false), (step.clone(), true)]);
+        // It got faster itself, only the child made it slower, and the other way round.
+        let (quick, slow) = (run(100.0, 4_300.0), run(600.0, 3_000.0));
+        let expected = [(cc, false), (step, true)];
+        assert_eq!(changes(slow.clone(), quick.clone()), expected);
+        assert_eq!(changes(quick, slow), expected);
     }
 
     #[test]

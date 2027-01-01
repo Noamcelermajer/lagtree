@@ -11,7 +11,7 @@ const MAX_TEXT_CHARS: usize = 200;
 const NOTABLE_GAP_MS: f64 = 50.0;
 
 /// Identifies a recorded line so its text can be updated after an in-place redraw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LineId(usize);
 
 pub(crate) struct Recorder {
@@ -121,6 +121,10 @@ impl Recorder {
                 self.original = None;
             }
         }
+    }
+
+    pub fn has_text(&self, id: LineId) -> bool {
+        matches!(self.lines.get(id.0), Some(Some(line)) if !line.text.is_empty())
     }
 
     /// The line changed on screen after it was completed.

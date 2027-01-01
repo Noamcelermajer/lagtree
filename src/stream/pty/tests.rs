@@ -664,6 +664,32 @@ fn lines_under_a_progress_pane_keep_their_end_and_their_time() {
     }
 }
 
+/// It can reach almost to the edge, and the pane can be erased before it is shown.
+#[test]
+fn a_long_line_from_under_a_progress_pane_has_an_end() {
+    let long = "w".repeat(INNER * 2 - 6);
+    let start = "\x1b[3;1H";
+    let covered = format!("{}{start}", pane());
+    let erased = format!("{start}{}", " ".repeat(INNER * 3));
+    for erased in ["", &erased] {
+        let shown = format!("{erased}{start}{long:0$}after\x1b[K\r\n", INNER * 2);
+        let writes = [
+            (100.0, "one\r\ntwo\r\n"),
+            (1_000.0, &covered),
+            (3_000.0, &shown),
+            (4_000.0, "end\r\n"),
+        ];
+        let want = [
+            line("one", 100.0, 100.0),
+            line("two", 100.0, 0.0),
+            line(&long, 3_000.0, 2_900.0),
+            line("after", 3_000.0, 0.0),
+            line("end", 4_000.0, 1_000.0),
+        ];
+        assert_eq!(timed(&mut conpty_rig(), &writes), want);
+    }
+}
+
 /// The first row of the pane is blank, so the line seems to go on in the second one.
 #[test]
 fn a_line_under_the_top_of_a_progress_pane_keeps_its_time() {
@@ -1524,4 +1550,104 @@ fn random_output_matches_a_plain_terminal() {
             scope.spawn(move || (first..40).step_by(4).for_each(check));
         }
     });
+}
+
+/// One frame of an animation can look like the first one.
+#[test]
+fn an_animation_can_end_with_its_first_text() {
+    let frame = |text: &str| format!("\x1b[1A\x1b[2K{text}\r\n");
+    let (b, c, a) = (frame("B"), frame("C"), frame("A"));
+    for conpty in [true, false] {
+        let mut rig = Rig::new(Display::Live);
+        rig.tracker.conpty = conpty;
+        let writes = [
+            (100.0, "A\r\n"),
+            (1_000.0, &b),
+            (2_000.0, &c),
+            (3_000.0, &a),
+            (3_100.0, "result\r\n"),
+        ];
+        assert_eq!(
+            timed(&mut rig, &writes),
+            [line("A", 3_000.0, 3_000.0), line("result", 3_100.0, 100.0)]
+        );
+    }
+}
+
+/// A list becomes shorter or is erased, and something is printed in its place.
+#[test]
+fn rows_that_a_list_has_lost_are_no_lines() {
+    for conpty in [true, false] {
+        let mut rig = Rig::new(Display::Live);
+        rig.tracker.conpty = conpty;
+        let list = |s: &str| format!("\x1b[2A\x1b[2Kfetch\r\n\x1b[2K{s} link\r\n");
+        let (a, b) = (list("-"), list("/"));
+        let clear = "\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[G";
+        let writes = [
+            (50.0, "begin\r\n"),
+            (100.0, "fetch\r\n* link\r\n"),
+            (1_000.0, &a),
+            (4_000.0, &b),
+            (4_080.0, clear),
+            (4_081.0, "result\r\n"),
+            (5_000.0, "end\r\n"),
+        ];
+        let want = [
+            line("begin", 50.0, 50.0),
+            line("result", 4_081.0, 4_031.0),
+            line("end", 5_000.0, 919.0),
+        ];
+        assert_eq!(timed(&mut rig, &writes), want);
+        assert_eq!(rig.terminal.rows(), [" +0.05s │ begin", " +4.03s │ result", " +0.92s │ end"]);
+        let mut rig = Rig::new(Display::Live);
+        rig.tracker.conpty = conpty;
+        assert_eq!(timed(&mut rig, &writes[..6]), want[..2]);
+    }
+}
+
+#[test]
+fn coloured_rows_at_the_end_are_no_lines() {
+    let rows = format!("\x1b[44m{}\x1b[m\x1b[2;1H", " ".repeat(INNER * 5));
+    let mut rig = conpty_rig();
+    rig.feed(0.0, format!("one\r\n{rows}two\r\n").as_bytes());
+    assert_eq!(texts(&rig.finish(0.0)), ["one", "two"]);
+    assert_eq!(rig.text_rows(), ["one", "two"]);
+}
+
+/// Two sizes are answered with one repaint, before anything was printed.
+#[test]
+fn blank_rows_of_a_repaint_are_no_lines() {
+    let mut rig = conpty_rig();
+    rig.feed(0.0, b"\x1b[2J\x1b[H");
+    rig.resize(40, 5);
+    rig.resize(40, 20);
+    rig.feed(100.0, repaint(20, &[], (0, 0)).as_bytes());
+    rig.tick(3_000.0, "");
+    rig.feed(4_000.0, b"L001\r\n");
+    rig.feed(5_000.0, b"L002\r\n");
+    assert_eq!(texts(&rig.finish(6_000.0)), ["L001", "L002"]);
+}
+
+/// The user's terminal is wider than the program knows.
+#[test]
+fn a_full_screen_program_stays_within_its_right_edge() {
+    let full: String = ('a'..='z').cycle().take(INNER).collect();
+    for text in [
+        format!("\x1b[H{full}\x1b[H\x1b[3@>>>\x1b[2;5Hx\x1b[@y"),
+        // How ncurses writes the last cell, twice.
+        "\x1b[8;39H1\x08\x1b[1@.\x1b[8;39H2\x08\x1b[1@.".to_string(),
+        format!("\x1b[H{full}\x1b[1;5H\x1b[999@Z"),
+        "\x1b[H\x1b[999CX\x1b[3;999HY\x1b[5;1H\x1b[999G\x1b[4D12:30".to_string(),
+        "\x1b[1;38H\tX\x1b[2;3H\ty".to_string(),
+    ] {
+        let mut plain = Terminal::new(INNER as u16, ROWS);
+        plain.parser.process(b"\x1b[?1049h");
+        plain.parser.process(text.as_bytes());
+        for parts in splits(text.as_bytes()) {
+            let mut rig = Rig::new(Display::Live);
+            rig.feed(0.0, b"\x1b[?1049h");
+            parts.iter().for_each(|p| rig.feed(0.0, p));
+            assert_eq!(rig.terminal.rows(), plain.rows(), "{text:?}");
+        }
+    }
 }

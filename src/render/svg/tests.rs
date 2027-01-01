@@ -54,6 +54,7 @@ fn lane(name: &str, depth: usize, intervals: &[(f64, f64)]) -> Lane {
         intervals: intervals.to_vec(),
         most_at_once: intervals.len(),
         cpu_pieces: even_cpu(intervals, 1.0),
+        measured: true,
         still_running: false,
     }
 }
@@ -146,6 +147,7 @@ fn sample_diff() -> TraceDiff {
         started_at_utc: "2027-01-01T12:00:00Z".into(),
         command: "cargo build".into(),
         exit_code: 0,
+        interrupted: false,
         runs: 1,
         wall_range_ms: None,
         os: "linux".into(),
@@ -632,6 +634,58 @@ fn states_of_a_run() {
     ] {
         assert!(text.contains(expected), "{expected:?} is missing in {text}");
     }
+}
+
+#[test]
+fn short_runs_have_no_average() {
+    let mut t = build_trace();
+    let note = |t: &Trace| all_text(&check(&report(t, &ReportOptions::default())));
+    t.total_cpu_ms = 18_000.0;
+    assert!(note(&t).contains("1.5 cores on average"));
+    // The CPU time is counted in ticks that are longer than this run.
+    (t.wall_ms, t.total_cpu_ms) = (10.0, 15.6);
+    let text = note(&t);
+    assert!(text.contains("too short for an average") && !text.contains("cores on"), "{text}");
+}
+
+#[test]
+fn waits_count_what_they_leave_out() {
+    let mut t = build_trace();
+    t.stalls.truncate(1);
+    let other = t.stalls[0].active_processes[0].clone();
+    for name in ["a_long_name", "another_rather_long_name", "ld"] {
+        let name = name.to_string();
+        t.stalls[0].active_processes.push(StallContributor { name, count: 1, ..other.clone() });
+    }
+    let text = |t: &Trace| all_text(&check(&draw(t, &options(0, 5))));
+    assert!(text(&t).contains("+ a_long_name, 2 more"), "{}", text(&t));
+    t.stalls[0].more_groups = 7;
+    assert!(text(&t).contains("+ a_long_name, 9 more"), "{}", text(&t));
+    // Not even the longest names hide the number.
+    t.stalls[0].active_processes[0].name = "x".repeat(99);
+    assert!(text(&t).contains("+ 10 more"), "{}", text(&t));
+}
+
+#[test]
+fn unknown_cpu_time_is_mentioned() {
+    let mut t = build_trace();
+    t.stalls[0].active_processes[0].measured = false;
+    t.stalls[0].cpu_ms = 0.0;
+    t.processes[1].measured = false;
+    t.peak_rss_bytes = 0;
+    t.total_io_bytes = 0;
+    let text = all_text(&check(&report(&t, &ReportOptions::default())));
+    assert!(text.contains("CPU time unknown: process of another user"), "{text}");
+    assert!(text.contains("CPU time of 1 process of another user unknown."), "{text}");
+    assert!(!text.contains("0 B") && text.matches("|unknown|").count() == 2, "{text}");
+}
+
+#[test]
+fn diff_card_warns_about_interrupted_runs() {
+    let mut d = sample_diff();
+    d.after.interrupted = true;
+    let text = all_text(&check(&diff_report(&d, &ReportOptions::default())));
+    assert!(text.contains("Warning: the run after the change was interrupted"), "{text}");
 }
 
 #[test]

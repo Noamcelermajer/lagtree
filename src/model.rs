@@ -124,8 +124,9 @@ pub struct StallEvent {
     pub redraws: u32,
     /// CPU time the whole tree used during the window, see [`ProcessSpan::cpu_samples`].
     pub cpu_ms: f64,
-    /// The processes the command was waiting for, most relevant first. Parents that
-    /// merely waited for a listed child, without working themselves, are left out.
+    /// The processes the command was waiting for, most relevant first. Those that merely
+    /// waited for a listed one, without working themselves, are left out. Those that idled
+    /// next to the others, such as a server, come last.
     pub active_processes: Vec<StallContributor>,
     /// Groups that are missing in `active_processes`, because only the first ones are kept.
     pub more_groups: u32,

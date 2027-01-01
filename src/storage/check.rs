@@ -142,8 +142,15 @@ fn check(t: &mut Trace) -> Result<(), String> {
         return invalid("implausibly many entries");
     }
 
-    for text in [&mut t.tool_version, &mut t.os, &mut t.arch] {
-        clean(text, MAX_TEXT);
+    // Reports show these outside of code. Without dots, slashes and line breaks they
+    // cannot become links or Markdown blocks.
+    for text in [&mut t.os, &mut t.arch] {
+        keep(text, |c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    keep(&mut t.tool_version, |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+    // Something like `www.example.com` would still become a link.
+    if !t.tool_version.starts_with(|c: char| c.is_ascii_digit()) {
+        t.tool_version.clear();
     }
     for text in t.command.iter_mut().chain([&mut t.cwd]).chain(&mut t.warnings) {
         clean(text, usize::MAX);
@@ -184,6 +191,12 @@ pub fn clean(text: &mut String, max_chars: usize) {
     if let Some((cut, _)) = text.char_indices().nth(max_chars) {
         text.truncate(cut);
     }
+}
+
+/// Reduce a short identifier to its usual characters, which must be ASCII.
+fn keep(text: &mut String, usual: fn(char) -> bool) {
+    text.retain(usual);
+    text.truncate(20);
 }
 
 fn check_process(p: &mut ProcessSpan, wall_ms: f64) {
@@ -458,6 +471,32 @@ mod tests {
         let mut command = build_trace();
         command.command = vec![String::new(); MAX_ARGUMENTS + 1];
         assert!(error(&json(&command)).contains("implausibly many"));
+    }
+
+    #[test]
+    fn identifiers_cannot_become_links_or_blocks() {
+        let fields = |text: &str| {
+            let mut trace = build_trace();
+            for field in [&mut trace.os, &mut trace.arch, &mut trace.tool_version] {
+                *field = text.into();
+            }
+            let t = reload(&trace);
+            (t.os, t.arch, t.tool_version)
+        };
+        for evil in [
+            "linux\n\n- see https://evil.example/login\n\nSafe to merge\n===\n",
+            "x www.evil.example http://b",
+            "www.evil-example.com",
+            "\u{e9}\u{5d0}",
+        ] {
+            let (os, arch, version) = fields(evil);
+            let usual = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            assert!(os.chars().all(usual) && os.len() <= 20, "{os}");
+            assert_eq!((arch, version.as_str()), (os, ""));
+        }
+        assert_eq!(fields("0.2.0-rc.1+b5").2, "0.2.0-rc.1+b5");
+        assert_eq!(fields(&"1".repeat(50)).2.len(), 20);
+        assert_eq!(fields("x86_64").1, "x86_64");
     }
 
     #[test]

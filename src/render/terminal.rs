@@ -8,8 +8,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::format::{bytes, clean_text, duration, duration_change, percent_change};
 use super::ReportOptions;
 use crate::analyze::{self, Lane, StallHint, Waterfall};
-use crate::diff::{BeforeAfter, Confidence, Delta, GroupDiff, Side, StallDiff, TraceDiff};
-use crate::model::{StallContributor, StallEvent, Trace};
+use crate::diff::{
+    BeforeAfter, Confidence, Delta, GroupDiff, Side, StallDiff, TraceDiff, MIN_CHANGE_MS,
+};
+use crate::model::{StallEvent, Trace};
 use crate::stream::truncate_display_width;
 
 /// Wider cards only move the numbers away from the bars.
@@ -22,8 +24,6 @@ const RED_MS: f64 = 2000.0;
 /// CPU time is counted in ticks of up to 16 ms per process, which makes the average number
 /// of busy cores meaningless for shorter times.
 const MIN_FOR_CORES_MS: f64 = 250.0;
-/// Changes below this are noise in any comparison.
-const MIN_CHANGE_MS: f64 = 10.0;
 const LEFT_TO_RIGHT_MARK: char = '\u{200E}';
 
 /// The post-mortem card. Ends with a line break.
@@ -399,6 +399,16 @@ pub(super) fn exit_text(code: i32) -> String {
     format!("exit {}", exit_code(code))
 }
 
+/// A command can take an interrupt well and exit with 0.
+pub(super) fn outcome_text(code: i32, interrupted: bool) -> String {
+    let code = exit_text(code);
+    if interrupted {
+        format!("interrupted, {code}")
+    } else {
+        code
+    }
+}
+
 /// Windows reports crashes as NTSTATUS values, which are only known in hex.
 pub(super) fn exit_code(code: i32) -> String {
     if code < -0xFFFF {
@@ -414,8 +424,7 @@ pub(super) fn totals(trace: &Trace) -> Vec<Row> {
         Row::new(Ink::Dim, format!("{label} ")).with(Ink::Plain, value)
     };
     let mut cpu = fact("CPU", duration(trace.total_cpu_ms));
-    if trace.wall_ms >= MIN_FOR_CORES_MS && trace.total_cpu_ms > 0.0 {
-        let busy = cores(trace.total_cpu_ms / trace.wall_ms);
+    if let Some(busy) = average_cores(trace).filter(|_| trace.total_cpu_ms > 0.0) {
         cpu.push(Ink::Dim, format!(" (avg {busy} of {})", count(trace.cpus as usize, "core")));
     }
     let mut facts = vec![Row::new(Ink::Plain, count(trace.processes.len(), "process")), cpu];
@@ -424,8 +433,20 @@ pub(super) fn totals(trace: &Trace) -> Vec<Row> {
             fact("peak RSS", bytes(trace.peak_rss_bytes)).with(Ink::Dim, " (largest process)"),
         );
     }
-    facts.push(fact(trace.capture_method.io_label(), bytes(trace.total_io_bytes)));
+    facts.push(fact(trace.capture_method.io_label(), io_text(trace)));
     facts
+}
+
+/// How many cores the command kept busy, `None` if it was too short to tell.
+pub(super) fn average_cores(trace: &Trace) -> Option<String> {
+    (trace.wall_ms >= MIN_FOR_CORES_MS).then(|| cores(trace.total_cpu_ms / trace.wall_ms))
+}
+
+pub(super) fn io_text(trace: &Trace) -> String {
+    match trace.total_io_bytes {
+        0 if trace.processes.iter().any(|p| !p.measured) => "unknown".into(),
+        n => bytes(n),
+    }
 }
 
 fn cores(n: f64) -> String {
@@ -574,6 +595,7 @@ pub(super) fn chart(
 ) -> Vec<Row> {
     let lanes = &waterfall.lanes;
     let any_running = lanes.iter().any(|l| l.still_running);
+    let any_unknown = lanes.iter().any(|l| !l.measured);
     let cells: Vec<Cells> = lanes.iter().map(|l| lane_cells(l, any_running, style)).collect();
     let prefixes = tree_prefixes(lanes, style);
     let detailed = style.width >= 60;
@@ -616,7 +638,16 @@ pub(super) fn chart(
     if any_running {
         rows.extend(style.wrap(Ink::Dim, "+ still running when the command ended"));
     }
+    if any_unknown {
+        let text = "unknown CPU time, memory and I/O: process of another user";
+        rows.extend(style.wrap(Ink::Dim, &format!("{} {text}", unknown(style))));
+    }
     rows
+}
+
+/// Instead of a number that could not be measured.
+fn unknown(style: Style) -> &'static str {
+    style.pick("–", "-")
 }
 
 fn lane_cells(lane: &Lane, any_running: bool, style: Style) -> Cells {
@@ -625,15 +656,16 @@ fn lane_cells(lane: &Lane, any_running: bool, style: Style) -> Cells {
         (false, true) => " ",
         (false, false) => "",
     };
+    let measured = |text: String| if lane.measured { text } else { unknown(style).into() };
     [
         format!("{}{mark}", duration(lane.busy_ms)),
-        duration(lane.cpu_ms),
+        measured(duration(lane.cpu_ms)),
         // Every process uses memory, so zero means that it could not be measured.
         match lane.peak_rss_bytes {
-            0 => style.pick("–", "-").to_string(),
-            n => bytes(n),
+            0 => unknown(style).into(),
+            n => measured(bytes(n)),
         },
-        bytes(lane.io_bytes),
+        measured(bytes(lane.io_bytes)),
     ]
 }
 
@@ -772,6 +804,10 @@ fn lane_bar(lane: &Lane, wall_ms: f64, cpus: u32, width: usize, style: Style) ->
         // Whatever ran is visible, no matter how short it was.
         let covered = if first < last { first..last } else { start / SLICES..start / SLICES + 1 };
         for cell in covered {
+            if !lane.measured {
+                cells[cell] = style.pick('─', '-');
+                continue;
+            }
             let busy: Vec<f32> =
                 load[cell * SLICES..][..SLICES].iter().flatten().copied().collect();
             cells[cell] = shade(busy.iter().sum::<f32>() / busy.len() as f32, style);
@@ -889,8 +925,9 @@ fn stall_list(trace: &Trace, stalls: &[&StallEvent], style: Style) -> Vec<Row> {
     let time_end = 3 + times.iter().map(|t| t.width()).max().unwrap_or(0);
     let indent = time_end + 2;
     let room = style.width.saturating_sub(indent);
-    let culprits: Vec<String> =
-        stalls.iter().map(|s| culprits(&s.active_processes, room * 45 / 100, style)).collect();
+    // On a narrow card the names matter more than the hint.
+    let culprit_room = (room * 45 / 100).max(24).min(room);
+    let culprits: Vec<String> = stalls.iter().map(|s| culprits(s, culprit_room, style)).collect();
     let hint_at = indent + 2 + culprits.iter().map(|c| c.width()).max().unwrap_or(0);
 
     let mut rows = vec![Row::new(Ink::Bold, "longest waits for output")];
@@ -921,29 +958,38 @@ pub(super) fn no_stalls_text(trace: &Trace) -> &'static str {
 }
 
 /// `rustc · app, ld ×3, +2 more`
-pub(super) fn culprits(active: &[StallContributor], room: usize, style: Style) -> String {
+pub(super) fn culprits(stall: &StallEvent, room: usize, style: Style) -> String {
+    /// Less of the first name says nothing.
+    const LEAST_NAME: usize = 8;
+    let active = &stall.active_processes;
+    let groups = active.len() + stall.more_groups as usize;
+    let more = |shown: usize| match groups - shown {
+        0 => String::new(),
+        n => format!(", +{n} more"),
+    };
     let mut out = String::new();
-    for (i, p) in active.iter().enumerate() {
-        let separator = if i == 0 { "" } else { ", " };
-        let rest = active.len() - i;
-        let more = format!("{separator}+{rest} more");
+    let mut shown = 0;
+    for p in active {
+        let separator = if shown == 0 { "" } else { ", " };
         // Leave room to say that some were left out.
-        let reserved = if rest > 1 { more.width() + 2 } else { 0 };
-        let used = out.width() + separator.width();
-        let most = if i == 0 { room } else { usize::MAX };
+        let taken = out.width() + separator.len() + more(shown + 1).len();
+        let free = room.saturating_sub(taken);
+        let most = if shown == 0 { free.max(LEAST_NAME.min(room)) } else { usize::MAX };
         // In a list, the longest member of a group would read like another entry.
-        let detail = p.detail.as_deref().filter(|_| p.count == 1 || active.len() == 1);
+        let detail = p.detail.as_deref().filter(|_| p.count == 1 || groups == 1);
         let (name, suffix) = label_parts(&p.name, detail, p.count, most, style);
-        if i > 0 && used + name.width() + suffix.width() + reserved > room {
-            if out.width() + more.width() <= room {
-                out.push_str(&more);
-            }
+        if shown > 0 && name.width() + suffix.width() > free {
             break;
         }
         out.push_str(&format!("{separator}{name}{suffix}"));
+        shown += 1;
     }
     if out.is_empty() {
-        out = style.cut("no process captured", room);
+        return style.cut("no process captured", room);
+    }
+    let more = more(shown);
+    if out.width() + more.len() <= room {
+        out.push_str(&more);
     }
     out
 }
@@ -953,15 +999,19 @@ pub(super) fn hint_forms(stall: &StallEvent) -> Vec<String> {
     // Without a process there is no CPU time to judge by, and a short wait has too little.
     let measured = !stall.active_processes.is_empty() && stall.duration_ms >= MIN_FOR_CORES_MS;
     let busy = format!("{} cores busy", cores(stall.cpu_ms / stall.duration_ms));
+    let text = |forms: &[&str]| forms.iter().map(|f| f.to_string()).collect();
     let mut forms = match analyze::stall_hint(stall) {
         _ if !measured => Vec::new(),
         StallHint::CpuBound => vec![format!("CPU-bound, {busy}"), "CPU-bound".into()],
-        StallHint::Waiting => vec![
-            "almost no CPU used: network, disk, a lock or a sleep".into(),
-            "almost no CPU used".into(),
-            "waiting".into(),
-        ],
+        StallHint::Waiting => text(&[
+            "almost no CPU used: network, disk, a lock or a sleep",
+            "almost no CPU used",
+            "waiting",
+        ]),
         StallHint::Mixed => vec![busy],
+        StallHint::Unknown => {
+            text(&["CPU time unknown: process of another user", "CPU time unknown"])
+        }
     };
     // A single one is no sign of a progress bar.
     if stall.redraws > 1 {
@@ -1027,8 +1077,8 @@ fn diff_header(diff: &TraceDiff, style: Style) -> Vec<Row> {
 }
 
 fn exit_fact(side: &Side) -> Row {
-    let ink = if side.exit_code == 0 { Ink::Plain } else { Ink::Alert };
-    Row::new(ink, exit_text(side.exit_code))
+    let ink = if side.exit_code == 0 && !side.interrupted { Ink::Plain } else { Ink::Alert };
+    Row::new(ink, outcome_text(side.exit_code, side.interrupted))
 }
 
 fn diff_wall(diff: &TraceDiff, style: Style) -> Vec<Row> {
@@ -1056,7 +1106,16 @@ pub(super) fn diff_warnings(diff: &TraceDiff) -> Vec<String> {
         warnings.push("the two runs used different commands".to_string());
     }
     let (before, after) = (diff.before.exit_code, diff.after.exit_code);
-    if before != after {
+    let interrupted = match (diff.before.interrupted, diff.after.interrupted) {
+        (true, true) => Some("both runs were"),
+        (true, false) => Some("the run before the change was"),
+        (false, true) => Some("the run after the change was"),
+        (false, false) => None,
+    };
+    // An interrupt usually changes the exit code as well.
+    if let Some(runs) = interrupted {
+        warnings.push(format!("{runs} interrupted and may not have done all of the work"));
+    } else if before != after {
         warnings.push(format!(
             "the exit code changed from {} to {}, the runs may not have done the same work",
             exit_code(before),
@@ -1283,7 +1342,7 @@ fn change_table(title: &str, changes: &[Change], confidence: Confidence, style: 
         if let Some(ms) = ms.filter(|_| bar > 0 && scale > 0.0) {
             row.push(ink, solid_bar(ms / scale * bar as f64, bar, style));
         }
-        let text = ms.map_or_else(|| style.pick("–", "-").to_string(), duration);
+        let text = ms.map_or_else(|| unknown(style).to_string(), duration);
         row.push_right(
             if ms.is_some() { Ink::Plain } else { Ink::Dim },
             &text,
@@ -1339,6 +1398,7 @@ pub(super) mod fixtures {
             intervals: intervals.to_vec(),
             most_at_once: intervals.len(),
             cpu_pieces: crate::testdata::even_cpu(intervals, 0.8),
+            measured: true,
             still_running: false,
         }
     }
@@ -1379,7 +1439,6 @@ pub(super) mod fixtures {
     pub fn hostile(text: &str) -> (Trace, Waterfall) {
         let mut trace = build_trace();
         trace.id = text.into();
-        trace.tool_version = text.into();
         trace.command = vec![text.into(), "--flag".into(), text.into()];
         trace.warnings = vec![text.into()];
         for p in &mut trace.processes {
@@ -1408,6 +1467,7 @@ pub(super) mod fixtures {
             started_at_utc: "2027-01-01T12:00:00Z".into(),
             command: name.into(),
             exit_code: 0,
+            interrupted: false,
             runs: 1,
             wall_range_ms: None,
             os: "linux".into(),
@@ -1465,7 +1525,7 @@ mod tests {
     use super::fixtures::*;
     use super::*;
     use crate::analyze::CpuPiece;
-    use crate::model::{CaptureMethod, MultiRunStats};
+    use crate::model::{CaptureMethod, MultiRunStats, StallContributor};
     use crate::testdata::{build_trace, line, span};
 
     fn options(width: usize) -> ReportOptions {
@@ -1816,6 +1876,18 @@ mod tests {
         assert_eq!(hint(100.0, 80.0, 1), [""; 0]);
         assert_eq!(hint(100.0, 80.0, 2), ["2 in-place redraws"]);
 
+        // Another program kept a part of a core busy, or all of one.
+        let partly_unknown = |cpu_ms: f64| {
+            let mut stall = build_trace().stalls.remove(0);
+            stall.active_processes[0].measured = false;
+            hint_forms(&StallEvent { duration_ms: 1000.0, cpu_ms, ..stall })
+        };
+        for cpu_ms in [0.0, 400.0] {
+            let want = ["CPU time unknown: process of another user", "CPU time unknown"];
+            assert_eq!(partly_unknown(cpu_ms), want);
+        }
+        assert_eq!(partly_unknown(940.0)[0], "CPU-bound, 0.9 cores busy");
+
         // A narrow card shows a shorter form instead of a part of the longest one.
         let mut trace = build_trace();
         let text = card(&trace, &build_waterfall(), &options(60));
@@ -1830,7 +1902,8 @@ mod tests {
 
     #[test]
     fn culprits_are_cut_with_a_count() {
-        let active: Vec<StallContributor> = [("rustc", 16), ("link", 1), ("git", 1)]
+        let mut stall = build_trace().stalls.remove(0);
+        stall.active_processes = [("rustc", 16), ("link", 1), ("git", 1)]
             .map(|(name, count)| StallContributor {
                 name: name.into(),
                 detail: Some("x".into()),
@@ -1840,10 +1913,70 @@ mod tests {
                 measured: true,
             })
             .into();
-        assert_eq!(culprits(&active, 60, style(80)), "rustc ×16, link · x, git · x");
-        assert_eq!(culprits(&active, 27, style(80)), "rustc ×16, +2 more");
-        assert_eq!(culprits(&active[..1], 60, style(80)), "rustc ×16 · x, …");
-        assert_eq!(culprits(&[], 60, style(80)), "no process captured");
+        assert_eq!(culprits(&stall, 60, style(80)), "rustc ×16, link · x, git · x");
+        assert_eq!(culprits(&stall, 27, style(80)), "rustc ×16, +2 more");
+        // Those that the trace only counts are left out as well.
+        stall.more_groups = 12;
+        assert_eq!(culprits(&stall, 60, style(80)), "rustc ×16, link · x, git · x, +12 more");
+        assert_eq!(culprits(&stall, 38, style(80)), "rustc ×16, link · x, git · x, +12 more");
+        assert_eq!(culprits(&stall, 37, style(80)), "rustc ×16, link · x, +13 more");
+        // A long first name leaves room for the count, unless hardly anything is left of it.
+        stall.active_processes[0].name = "a_rather_long_name.py".into();
+        assert_eq!(culprits(&stall, 24, style(80)), "a_rather_… ×16, +14 more");
+        assert_eq!(culprits(&stall, 10, style(80)), "a_r… ×16");
+        stall.active_processes.truncate(1);
+        assert_eq!(culprits(&stall, 60, style(80)), "a_rather_long_name.py ×16, +12 more");
+        stall.more_groups = 0;
+        assert_eq!(culprits(&stall, 60, style(80)), "a_rather_long_name.py ×16 · x, …");
+        stall.active_processes.clear();
+        assert_eq!(culprits(&stall, 60, style(80)), "no process captured");
+    }
+
+    #[test]
+    fn unknown_counters_are_not_shown_as_zero() {
+        let mut trace = build_trace();
+        for p in &mut trace.processes[1..] {
+            (p.measured, p.peak_rss_bytes, p.io_bytes) = (false, 0, 0);
+            (p.cpu_user_ms, p.cpu_kernel_ms) = (0.0, 0.0);
+        }
+        trace.total_io_bytes = 0;
+        for (opts, unknown, bar) in [
+            (options(140), "–", "───"),
+            (ReportOptions { ascii: true, ..options(140) }, "-", "---"),
+        ] {
+            let text = report(&trace, &opts);
+            let row = text.lines().find(|l| l.contains("git fetch")).unwrap();
+            let cells: Vec<&str> = row.split_whitespace().skip_while(|c| *c != "2.48s").collect();
+            assert_eq!(cells[1..4], [unknown; 3], "{text}");
+            assert!(cells[4].starts_with(bar), "{text}");
+            let note = format!("\n{unknown} unknown CPU time, memory and I/O: process of another");
+            assert!(text.contains(&note) && text.contains("logical I/O unknown"), "{text}");
+        }
+        assert!(!report(&build_trace(), &options(140)).contains("unknown"));
+    }
+
+    #[test]
+    fn interrupted_runs_are_marked() {
+        let mut diff = diff_of("cargo build");
+        let warnings = |diff: &TraceDiff| {
+            let text = diff_report(diff, &options(200));
+            text.lines().filter(|l| l.starts_with("warning")).collect::<Vec<_>>().join("\n")
+        };
+        diff.after.interrupted = true;
+        let text = diff_report(&diff, &options(200));
+        assert!(text.contains("interrupted, exit 0"), "{text}");
+        let after =
+            "warning: the run after the change was interrupted and may not have done all of \
+                     the work";
+        assert_eq!(warnings(&diff), after);
+        // That the exit code changed is no news then.
+        diff.after.exit_code = 130;
+        assert_eq!(warnings(&diff), after);
+        diff.before = Side { id: diff.before.id.clone(), ..diff.after.clone() };
+        assert!(warnings(&diff).starts_with("warning: both runs were interrupted"));
+        assert_eq!(warnings(&diff).lines().count(), 1);
+        (diff.after.interrupted, diff.after.exit_code) = (false, 0);
+        assert!(warnings(&diff).starts_with("warning: the run before the change was interrupted"));
     }
 
     #[test]

@@ -39,7 +39,7 @@ fn description(trace: &Trace, stalls: &[StallEvent]) -> String {
     let mut text = format!(
         "{} wall time, {}, {} processes, {} CPU time.",
         format::duration(finite(trace.typical_wall_ms())),
-        parts::exit_text(trace.exit_code, trace.interrupted),
+        terminal::outcome_text(trace.exit_code, trace.interrupted),
         trace.processes.len(),
         format::duration(finite(trace.total_cpu_ms)),
     );
@@ -68,7 +68,7 @@ fn header(c: &mut Canvas, trace: &Trace) -> f64 {
     let reserved = hero.width(&wall).max(150.0) + PAD;
     let y = parts::command(c, &public_command(&trace.command_line(), &trace.cwd), 50.0, reserved);
 
-    let status = parts::exit_text(trace.exit_code, trace.interrupted);
+    let status = terminal::outcome_text(trace.exit_code, trace.interrupted);
     let tone = match (trace.interrupted, trace.exit_code) {
         (true, _) => color::WAIT,
         (false, 0) => color::GOOD,
@@ -93,7 +93,8 @@ fn header(c: &mut Canvas, trace: &Trace) -> f64 {
 
 fn tiles(c: &mut Canvas, trace: &Trace, y: f64) -> f64 {
     let cpu = finite(trace.total_cpu_ms);
-    let cores = if trace.wall_ms > 0.0 { finite(cpu / trace.wall_ms) } else { 0.0 };
+    let cores = terminal::average_cores(trace)
+        .map_or("too short for an average".into(), |n| format!("{n} cores on average"));
     let parallel = match (trace.processes.len(), most_at_once(trace)) {
         (0, _) => "none captured".to_string(),
         (1, _) => "no subprocesses".to_string(),
@@ -102,6 +103,11 @@ fn tiles(c: &mut Canvas, trace: &Trace, y: f64) -> f64 {
     // `logical I/O` as a heading.
     let io = trace.capture_method.io_label();
     let io = &format!("{}{}", io[..1].to_uppercase(), &io[1..]);
+    // Every process uses memory.
+    let memory = match trace.peak_rss_bytes {
+        0 => "unknown".into(),
+        n => format::bytes(n),
+    };
     let tile = |label: &str, value: String, note: String| Tile {
         label: label.to_string(),
         value,
@@ -111,9 +117,9 @@ fn tiles(c: &mut Canvas, trace: &Trace, y: f64) -> f64 {
         c,
         y,
         &[
-            tile("CPU time", format::duration(cpu), format!("{cores:.1} cores on average")),
-            tile("Peak memory", format::bytes(trace.peak_rss_bytes), "largest process".into()),
-            tile(io, format::bytes(trace.total_io_bytes), "read and written".into()),
+            tile("CPU time", format::duration(cpu), cores),
+            tile("Peak memory", memory, "largest process".into()),
+            tile(io, terminal::io_text(trace), "read and written".into()),
             tile("Processes", trace.processes.len().to_string(), parallel),
         ],
     )
@@ -210,7 +216,7 @@ fn chart(c: &mut Canvas, trace: &Trace, fall: &Waterfall, stalls: &[StallEvent],
     }
 
     let y = badges(c, stalls, &scale, bottom);
-    notes(c, fall, y)
+    notes(c, trace, fall, y)
 }
 
 fn lane_time(lane: &Lane) -> String {
@@ -413,7 +419,7 @@ fn badges(c: &mut Canvas, stalls: &[StallEvent], scale: &Scale, y: f64) -> f64 {
     y + 24.0
 }
 
-fn notes(c: &mut Canvas, fall: &Waterfall, y: f64) -> f64 {
+fn notes(c: &mut Canvas, trace: &Trace, fall: &Waterfall, y: f64) -> f64 {
     let mut notes = Vec::new();
     if fall.hidden_lanes > 0 {
         let (lanes, processes) = (fall.hidden_lanes, fall.hidden_processes);
@@ -425,6 +431,11 @@ fn notes(c: &mut Canvas, fall: &Waterfall, y: f64) -> f64 {
     }
     if fall.lanes.iter().any(|l| l.still_running) {
         notes.push("> still running when the measurement ended.".to_string());
+    }
+    let unknown = trace.processes.iter().filter(|p| !p.measured).count();
+    if unknown > 0 {
+        let of = plural(unknown, "process", "processes");
+        notes.push(format!("CPU time of {unknown} {of} of another user unknown."));
     }
     if notes.is_empty() {
         return y;
@@ -494,6 +505,7 @@ fn culprits(stall: &StallEvent, cwd: &str, max: f64) -> Vec<Span> {
     let Some((main, others)) = stall.active_processes.split_first() else {
         return vec![span("no process identified", color::MUTED)];
     };
+    const GAP: f64 = 8.0;
     let font = mono(LABEL);
     let name = |p: &StallContributor| {
         let name = hide_paths(&p.name, cwd);
@@ -503,22 +515,40 @@ fn culprits(stall: &StallEvent, cwd: &str, max: f64) -> Vec<Span> {
             name
         }
     };
-    let gap = 8.0;
-    let first = font.fit(&name(main), max);
-    let mut room = max - font.width(&first) - gap;
+    let others: Vec<String> = others.iter().map(name).collect();
+    let more = stall.more_groups as usize;
+    // The number of others fits always.
+    let least = match others.len() + more {
+        0 => 0.0,
+        n => font.width(&format!("+ {n} more")) + GAP,
+    };
+    let first = font.fit(&name(main), max - least);
+    let mut room = max - font.width(&first);
     let mut spans = vec![span(first, color::TEXT)];
-    let detail = main.detail.as_deref().filter(|d| !d.trim().is_empty());
-    let more = (!others.is_empty())
-        .then(|| format!("+ {}", others.iter().map(name).collect::<Vec<_>>().join(", ")));
-    for text in detail.map(|d| hide_paths(d, cwd)).into_iter().chain(more) {
-        if room < font.width("abcd…") {
-            break;
+    if let Some(detail) = main.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+        let most = room - least - GAP;
+        if most >= font.width("abcd…") {
+            let detail = font.fit(&hide_paths(detail, cwd), most);
+            room -= font.width(&detail) + GAP;
+            spans.push(span(detail, color::MUTED).gap(GAP));
         }
-        let text = font.fit(&text, room);
-        room -= font.width(&text) + gap;
-        spans.push(span(text, color::MUTED).gap(gap));
+    }
+    if least > 0.0 {
+        let text = others_text(&others, more, |text| font.width(text) <= room - GAP);
+        spans.push(span(text, color::MUTED).gap(GAP));
     }
     spans
+}
+
+/// `+ ld, git, 3 more` with as many of the names as fit.
+fn others_text(names: &[String], more: usize, fits: impl Fn(&str) -> bool) -> String {
+    let text = |shown: usize| {
+        let left_out = names.len() - shown + more;
+        let count = (left_out > 0).then(|| format!("{left_out} more"));
+        let parts: Vec<String> = names[..shown].iter().cloned().chain(count).collect();
+        format!("+ {}", parts.join(", "))
+    };
+    (1..=names.len()).rev().map(&text).find(|t| fits(t)).unwrap_or_else(|| text(0))
 }
 
 /// In the colours of the bars.
@@ -527,6 +557,7 @@ fn hint_dot(stall: &StallEvent) -> String {
         StallHint::CpuBound => format!("fill=\"{}\"", color::BUSY),
         StallHint::Waiting => format!("fill=\"{}\"", color::TRACK),
         StallHint::Mixed => format!("fill=\"{}\" fill-opacity=\"0.6\"", color::BUSY),
+        StallHint::Unknown => format!("fill=\"none\" stroke=\"{}\"", color::MUTED),
     }
 }
 
@@ -568,6 +599,7 @@ mod tests {
             intervals: intervals.to_vec(),
             most_at_once,
             cpu_pieces: crate::testdata::even_cpu(intervals, load),
+            measured: true,
             still_running: false,
         }
     }

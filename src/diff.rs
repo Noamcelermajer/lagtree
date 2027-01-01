@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::Serialize;
 
-use crate::analyze::{self, lanes_by_name, Lane};
+use crate::analyze::{self, lanes_by_name, Lane, NamedLane};
 use crate::model::{CaptureMethod, IoMode, StallEvent, Trace};
 use crate::render::format;
 
 /// Of the comparison as JSON. The field conventions are those of [`crate::model`].
 pub const DIFF_SCHEMA_VERSION: u32 = 1;
+/// Changes below this are noise in any comparison.
+pub const MIN_CHANGE_MS: f64 = 10.0;
 /// Without a limit, a tiny stall threshold would turn every line of output into a wait.
 const MAX_STALLS: usize = 100;
 
@@ -69,8 +71,9 @@ pub struct GroupDiff {
     pub cpu_ms: Delta,
     pub peak_rss_bytes: Delta,
     pub io_bytes: Delta,
-    /// The processes did next to nothing but wait for their children, in both traces.
-    /// The reports leave them out, because the children say where the time changed.
+    /// The processes did next to nothing but wait for others, in both traces, and the time
+    /// they did not wait does not explain the change either. The reports leave them out,
+    /// because the others say where the time changed.
     pub only_waited: bool,
 }
 
@@ -81,6 +84,8 @@ pub struct Side {
     pub started_at_utc: String,
     pub command: String,
     pub exit_code: i32,
+    /// Stopped by the user. The exit code does not always tell.
+    pub interrupted: bool,
     /// Number of measured runs behind the wall time.
     pub runs: usize,
     /// Fastest and slowest of several runs, `None` for a single run.
@@ -225,6 +230,7 @@ fn side(trace: &Trace) -> Side {
         started_at_utc: trace.started_at_utc.clone(),
         command: trace.command_line(),
         exit_code: trace.exit_code,
+        interrupted: trace.interrupted,
         runs: repeated.map_or(1, |m| m.runs),
         wall_range_ms: repeated.map(|m| Range { min: m.min_ms, max: m.max_ms }),
         os: trace.os.clone(),
@@ -249,30 +255,34 @@ fn confidence(before: &Side, after: &Side) -> Confidence {
 }
 
 fn diff_groups(before: &Trace, after: &Trace) -> Vec<GroupDiff> {
-    let mut pairs: BTreeMap<String, [Option<(Lane, bool)>; 2]> = BTreeMap::new();
+    let mut pairs: BTreeMap<String, [Option<NamedLane>; 2]> = BTreeMap::new();
     for (i, trace) in [before, after].into_iter().enumerate() {
-        for lane in lanes_by_name(trace) {
-            let pair = pairs.entry(lane.0.name.clone()).or_default();
-            pair[i] = Some(lane);
+        for named in lanes_by_name(trace) {
+            let pair = pairs.entry(named.lane.name.clone()).or_default();
+            pair[i] = Some(named);
         }
     }
     let mut groups: Vec<GroupDiff> = pairs
         .into_iter()
         .map(|(name, [before, after])| {
-            let only_waited = before.iter().chain(&after).all(|(_, waited)| *waited);
-            let (before, after) = (before.map(|b| b.0), after.map(|a| a.0));
+            let own = |side: &Option<NamedLane>| side.as_ref().map_or(0.0, |n| n.own_ms);
+            let own_change = (own(&after) - own(&before)).abs();
+            let only_waited = before.iter().chain(&after).all(|n| n.only_waited);
+            let (before, after) = (before.map(|b| b.lane), after.map(|a| a.lane));
             let delta = |value: fn(&Lane) -> f64| {
                 Delta::new(before.as_ref().map_or(0.0, value), after.as_ref().map_or(0.0, value))
             };
             let count = |lane: &Option<Lane>| lane.as_ref().map_or(0, |l| l.count);
+            let busy_ms = delta(|l| l.busy_ms);
             GroupDiff {
                 name,
                 count: BeforeAfter::new(count(&before), count(&after)),
-                busy_ms: delta(|l| l.busy_ms),
+                busy_ms,
                 cpu_ms: delta(|l| l.cpu_ms),
                 peak_rss_bytes: delta(|l| l.peak_rss_bytes as f64),
                 io_bytes: delta(|l| l.io_bytes as f64),
-                only_waited,
+                only_waited: only_waited
+                    && own_change <= (busy_ms.change().abs() / 2.0).max(MIN_CHANGE_MS),
             }
         })
         .collect();
@@ -488,8 +498,8 @@ fn is_unit(word: &str) -> bool {
 mod tests {
     use super::*;
     use crate::analyze::find_stalls;
-    use crate::model::MultiRunStats;
-    use crate::testdata::{build_trace, faster_build_trace, line, random_trace, span};
+    use crate::model::{MultiRunStats, ProcessSpan};
+    use crate::testdata::{build_trace, faster_build_trace, idle, line, random_trace, span};
 
     /// A run that printed these lines after the given waits, and then exited.
     fn run(threshold_ms: f64, output: &[(f64, &str)]) -> Trace {
@@ -601,10 +611,6 @@ mod tests {
 
     #[test]
     fn wrappers_are_recognised() {
-        let idle = |mut p: crate::model::ProcessSpan| {
-            (p.cpu_user_ms, p.cpu_kernel_ms) = (1.0, 0.0);
-            p
-        };
         let mut before = build_trace();
         before.processes = vec![
             idle(span(1, None, "npm", 0.0, 1_000.0)),
@@ -624,6 +630,103 @@ mod tests {
         assert_eq!(waited(&diff(&before, &after)), ["npm"]);
         after.processes.clear();
         assert_eq!(waited(&diff(&before, &after)), ["npm", "sh"]);
+    }
+
+    /// `(name, only_waited)` of the groups whose running time changed, largest change first.
+    fn changes(before: Vec<ProcessSpan>, after: Vec<ProcessSpan>) -> Vec<(String, bool)> {
+        let trace = |processes: Vec<ProcessSpan>| {
+            let wall_ms = processes.iter().map(|p| p.end_ms).fold(0.0, f64::max);
+            Trace { processes, wall_ms, ..build_trace() }
+        };
+        let changed = |g: &GroupDiff| g.busy_ms.change().abs() >= MIN_CHANGE_MS;
+        let groups = diff(&trace(before), &trace(after)).groups;
+        groups.into_iter().filter(changed).map(|g| (g.name, g.only_waited)).collect()
+    }
+
+    #[test]
+    fn a_service_left_behind_is_not_what_its_parent_waited_for() {
+        // `up` takes a while, then starts a server and exits at once.
+        let run = |up_ms: f64| {
+            let end_ms = up_ms + 5_000.0;
+            vec![
+                idle(span(1, None, "ci", 0.0, end_ms)),
+                idle(span(2, Some(1), "up", 50.0, up_ms)),
+                idle(span(3, Some(2), "server", up_ms - 5.0, end_ms)),
+                span(4, Some(1), "lint", up_ms, end_ms - 10.0),
+            ]
+        };
+        assert_eq!(
+            changes(run(1_000.0), run(4_000.0)),
+            [("ci".to_string(), true), ("up".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn a_client_waited_for_the_daemon_it_left_behind() {
+        let run = |build_ms: f64, cpu_ms: f64| {
+            let daemon = ProcessSpan {
+                exited: false,
+                cpu_user_ms: cpu_ms,
+                ..idle(span(2, Some(1), "daemon", 100.0, build_ms + 110.0))
+            };
+            vec![idle(span(1, None, "client", 0.0, build_ms + 110.0)), daemon]
+        };
+        let (client, daemon) = ("client".to_string(), "daemon".to_string());
+        let names = |cpu_share: f64| {
+            let mut names =
+                changes(run(1_000.0, 1_000.0 * cpu_share), run(3_000.0, 3_000.0 * cpu_share));
+            names.sort();
+            names
+        };
+        assert_eq!(names(0.8), [(client.clone(), true), (daemon.clone(), false)]);
+        // Nobody waited for one that idled.
+        assert_eq!(names(0.01), [(client, false), (daemon, false)]);
+    }
+
+    #[test]
+    fn a_wrapper_waits_for_what_its_short_lived_child_started() {
+        // Git Bash starts programs through a process that exits at once.
+        let run = |ms: f64| {
+            vec![
+                idle(span(1, None, "bash", 0.0, ms + 20.0)),
+                idle(span(2, Some(1), "bash", 5.0, 20.0)),
+                idle(span(3, Some(2), "sleep", 15.0, ms)),
+            ]
+        };
+        let names = changes(run(1_000.0), run(3_000.0));
+        assert_eq!(names.iter().map(|(_, waited)| *waited).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn a_wrapper_that_got_slower_itself_is_shown() {
+        let run = |own_ms: f64, child_ms: f64| {
+            vec![
+                idle(span(1, None, "step", 0.0, own_ms + child_ms)),
+                span(2, Some(1), "cc", own_ms, own_ms + child_ms),
+            ]
+        };
+        let (step, cc) = ("step".to_string(), "cc".to_string());
+        // The child still covers more than 80% of its time.
+        assert_eq!(
+            changes(run(50.0, 8_000.0), run(1_850.0, 7_800.0)),
+            [(step.clone(), false), (cc.clone(), false)]
+        );
+        // Here the child explains it, and a wrapper never starts equally fast.
+        assert_eq!(changes(run(50.0, 1_000.0), run(58.0, 1_004.0)), [(step.clone(), true)]);
+        let mut names = changes(run(50.0, 1_000.0), run(80.0, 1_200.0));
+        names.sort();
+        assert_eq!(names, [(cc, false), (step, true)]);
+    }
+
+    #[test]
+    fn a_console_host_is_nothing_to_wait_for() {
+        let run = |ms: f64| {
+            vec![
+                idle(span(1, None, "curl", 0.0, ms)),
+                idle(span(2, Some(1), "conhost.exe", 0.0, ms - 1.0)),
+            ]
+        };
+        assert!(changes(run(1_000.0), run(2_000.0)).contains(&("curl".to_string(), false)));
     }
 
     #[test]
@@ -891,7 +994,8 @@ mod tests {
     /// Scripts depend on these names.
     #[test]
     fn json_fields() {
-        let (before, after) = (build_trace(), faster_build_trace());
+        let (before, mut after) = (build_trace(), faster_build_trace());
+        after.interrupted = true;
         let d = diff(&with_runs(before, &[1.0, 2.0]), &after);
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(json["schema_version"], 1);
@@ -899,6 +1003,8 @@ mod tests {
         assert_eq!(json["before"]["wall_range_ms"], serde_json::json!({"min": 1.0, "max": 2.0}));
         assert!(json["after"].as_object().unwrap()["wall_range_ms"].is_null());
         assert_eq!(json["before"]["io_mode"], "pty");
+        assert_eq!(json["before"]["interrupted"], false);
+        assert_eq!(json["after"]["interrupted"], true);
         assert_eq!(json["before"]["capture_method"], "win32-job-iocp");
         assert_eq!(json["stalls"][0]["duration_ms"]["after"], 150.0);
         assert_eq!(json["confidence"], "single-run");

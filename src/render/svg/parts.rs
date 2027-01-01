@@ -2,7 +2,6 @@
 
 use super::canvas::{color, mono, sans, span, Anchor, Canvas, LEFT, PAD, RIGHT, WIDTH};
 use crate::render::paths::hide_paths;
-use crate::render::terminal;
 
 /// Durations come from files that may be damaged: never negative, `NaN` or too long to
 /// print (the limit is about 30 years).
@@ -26,15 +25,6 @@ pub(super) fn signed_number(number: &str) -> String {
         number.replacen('-', "−", 1)
     } else {
         number.trim_start_matches(['+', '-']).to_string()
-    }
-}
-
-pub(super) fn exit_text(code: i32, interrupted: bool) -> String {
-    let code = terminal::exit_text(code);
-    if interrupted {
-        format!("interrupted, {code}")
-    } else {
-        code
     }
 }
 

@@ -131,7 +131,7 @@ fn culprit_cell(stall: &StallEvent, style: Style) -> String {
     if stall.active_processes.is_empty() {
         return "no process captured".into();
     }
-    cell(&terminal::culprits(&stall.active_processes, NAME_WIDTH, style), NAME_WIDTH)
+    cell(&terminal::culprits(stall, NAME_WIDTH, style), NAME_WIDTH)
 }
 
 /// A line of output, or `end` for one of the two ends of the run.
@@ -147,9 +147,7 @@ fn footer(trace: &Trace) -> String {
         facts.push(terminal::count(trace.warnings.len(), "capture warning"));
     }
     facts.push(format!("captured by {}", trace.capture_method.label()));
-    let is_version = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
-    let version: String = trace.tool_version.chars().filter(is_version).take(20).collect();
-    facts.push(format!("[lagtree]({PROJECT_URL}) {version}"));
+    facts.push(format!("[lagtree]({PROJECT_URL}) {}", trace.tool_version).trim_end().into());
     format!("<sub>{}</sub>", sentence_case(&facts.join(" · ")))
 }
 
@@ -414,6 +412,19 @@ mod tests {
     }
 
     #[test]
+    fn waits_count_what_they_leave_out() {
+        let mut trace = build_trace();
+        trace.stalls[0].more_groups = 11;
+        trace.stalls[0].active_processes[0].measured = false;
+        trace.stalls[0].cpu_ms = 0.0;
+        let text = comment(&trace, build_waterfall(), 5);
+        trace.tool_version.clear();
+        assert!(comment(&trace, build_waterfall(), 5).contains("lagtree)</sub>"));
+        let row = "| `rustc · app, +11 more` | CPU time unknown: process of another user |";
+        assert!(text.contains(row), "{text}");
+    }
+
+    #[test]
     fn outcomes_are_explicit() {
         let mut trace = build_trace();
         trace.exit_code = 3;
@@ -549,6 +560,11 @@ mod tests {
         );
         assert!(text.contains("| exit |  | – | 900ms | unknown |"), "{text}");
         check_tables(&text);
+
+        diff.before.interrupted = true;
+        let text = diff_report(&diff, &ReportOptions::default());
+        assert!(text.contains("**Warning:** the run before the change was interrupted"), "{text}");
+        diff.before.interrupted = false;
 
         diff.same_command = false;
         diff.before.command = "/opt/bin/cargo b".into();

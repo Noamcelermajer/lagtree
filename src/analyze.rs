@@ -9,13 +9,13 @@ use crate::model::{ProcessSpan, StallContributor, StallEvent, TimedLine, Trace};
 const FOLD_FROM: usize = 3;
 /// A process whose children cover this share of its time waited for them...
 const WAITED_SHARE: f64 = 0.8;
-/// ...unless it kept a core busy for this share of the time itself.
-const WORKED_SHARE: f64 = 0.2;
+/// ...and one that did something itself for less than this share did not cause a stall.
+const OWN_SHARE: f64 = 0.2;
 /// A process that used less CPU time than this share of its time was idle.
 const IDLE_SHARE: f64 = 0.1;
-/// Overlaps that differ by less than this share are ordered by CPU time instead.
+/// Times that differ by less than this share are ordered by CPU time instead.
 const SIMILAR_SHARE: f64 = 0.05;
-/// Groups that were active for less than this share of a stall did not cause it.
+/// What was active for less than this share of a stall did not cause it.
 const NEGLIGIBLE_SHARE: f64 = 0.05;
 const MAX_CONTRIBUTORS: usize = 4;
 
@@ -38,6 +38,9 @@ pub struct Lane {
     /// Largest peak of a single process in the lane.
     pub peak_rss_bytes: u64,
     pub io_bytes: u64,
+    /// False if the CPU time, memory and I/O of a process in the lane are unknown, see
+    /// [`ProcessSpan::measured`].
+    pub measured: bool,
     /// `(start_ms, end_ms)` of every process in the lane.
     pub intervals: Vec<(f64, f64)>,
     /// How many processes of the lane ran at the same time at most.
@@ -79,6 +82,8 @@ pub enum StallHint {
     /// Next to no CPU was used: network, disk, a lock, or a sleep.
     Waiting,
     Mixed,
+    /// The CPU time of a process is unknown, and the others do not explain the stall.
+    Unknown,
 }
 
 /// Build the waterfall. `max_lanes == 0` means no limit.
@@ -106,31 +111,37 @@ pub fn waterfall(trace: &Trace, collapse: bool, max_lanes: usize) -> Waterfall {
     select_lanes(nodes, max_lanes)
 }
 
-/// One lane for each name over the whole trace, wherever its processes are in the tree.
-/// The flag says that its processes did next to nothing but wait for their children, as
-/// shells and script runners do.
-pub(crate) fn lanes_by_name(trace: &Trace) -> Vec<(Lane, bool)> {
+/// All processes with the same name, wherever they are in the tree.
+pub(crate) struct NamedLane {
+    pub lane: Lane,
+    /// Time in which the processes ran, but none of those they waited for.
+    pub own_ms: f64,
+    /// They did next to nothing but wait for others, as shells and script runners do.
+    pub only_waited: bool,
+}
+
+pub(crate) fn lanes_by_name(trace: &Trace) -> Vec<NamedLane> {
     if trace.processes.is_empty() {
         return Vec::new();
     }
     let tree = Tree::new(&trace.processes, trace.wall_ms);
-    let children = tree.children();
+    let waited_for = tree.waited_for();
     let mut all: Vec<usize> = (0..trace.processes.len()).collect();
     tree.sort_by_start(&mut all);
     group_by_name(all, |&i| &tree.labels[i].name)
         .into_iter()
         .map(|(name, members)| {
             let lane = tree.node(&members, 0).lane;
-            let mut below: Vec<usize> = members
-                .iter()
-                .flat_map(|&m| children[m].iter().copied())
-                .filter(|&child| tree.labels[child].name != *name)
-                .collect();
-            tree.sort_by_start(&mut below);
-            let below: Vec<(f64, f64)> = below.into_iter().map(|i| tree.spans[i]).collect();
-            let waited = union_ms(&below) >= WAITED_SHARE * lane.busy_ms
+            let mut waits = Vec::new();
+            for &m in &members {
+                let others = waited_for[m].iter().filter(|&&o| tree.labels[o].name != *name);
+                waits.extend(others.filter_map(|&o| tree.wait(m, o, tree.spans[m])));
+            }
+            let waited_ms = union_ms(&waits);
+            let only_waited = !waits.is_empty()
+                && waited_ms >= WAITED_SHARE * lane.busy_ms
                 && lane.cpu_ms < IDLE_SHARE * lane.busy_ms;
-            (lane, waited && !below.is_empty())
+            NamedLane { own_ms: (lane.busy_ms - waited_ms).max(0.0), only_waited, lane }
         })
         .collect()
 }
@@ -195,6 +206,8 @@ struct Tree<'a> {
     /// `None` only for the root.
     parents: Vec<Option<usize>>,
     root: usize,
+    /// See [`cpu_curve`].
+    cpu: Vec<Vec<(f64, f64)>>,
     wall_ms: f64,
 }
 
@@ -207,9 +220,11 @@ impl<'a> Tree<'a> {
             let start = clamp_ms(p.start_ms, wall_ms);
             (start, clamp_ms(p.end_ms, wall_ms).max(start))
         };
+        let spans: Vec<(f64, f64)> = processes.iter().map(span).collect();
         Self {
             processes,
-            spans: processes.iter().map(span).collect(),
+            cpu: processes.iter().zip(&spans).map(|(p, &span)| cpu_curve(p, span)).collect(),
+            spans,
             labels: processes.iter().map(label).collect(),
             parents,
             root,
@@ -227,31 +242,99 @@ impl<'a> Tree<'a> {
         children
     }
 
+    /// Which processes each one may have waited for: its children, and those that a child
+    /// left behind. Git Bash starts programs through a process that exits at once. When
+    /// they did is what [`Self::wait`] tells.
+    fn waited_for(&self) -> Vec<Vec<usize>> {
+        let helpers = self.helpers();
+        let mut waited_for = vec![Vec::new(); self.parents.len()];
+        for (i, parent) in self.parents.iter().enumerate().filter(|(i, _)| !helpers[*i]) {
+            let Some(parent) = *parent else { continue };
+            waited_for[parent].push(i);
+            let (parent_end_ms, end_ms) = (self.spans[parent].1, self.spans[i].1);
+            if parent_end_ms < end_ms {
+                // Nobody is left to wait for the end of a daemon, only for what it does.
+                let until_ms = if self.processes[i].exited { end_ms } else { parent_end_ms };
+                let ancestor = self.ancestors(parent).find(|&p| self.spans[p].1 > until_ms);
+                if let Some(ancestor) = ancestor {
+                    waited_for[ancestor].push(i);
+                }
+            }
+        }
+        waited_for
+    }
+
+    /// The part of `span` in which a process may have waited for `other`, one of its
+    /// [`Self::waited_for`]. But nobody waited for a service that idled while the process
+    /// worked, or that was still running when the process had ended.
+    fn wait(&self, index: usize, other: usize, span: (f64, f64)) -> Option<(f64, f64)> {
+        let shared = overlap(self.spans[other], span)?;
+        let needless = self.worked(index, shared) || self.outlived(other, index);
+        let service = self.idled(other, shared) && !self.finished(other, span.1);
+        (!(needless && service)).then_some(shared)
+    }
+
+    fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.parents[index], |&p| self.parents[p])
+    }
+
+    /// The process used a notable amount of CPU time during `span`.
+    fn worked(&self, index: usize, span: (f64, f64)) -> bool {
+        self.cpu_during(index, span) >= IDLE_SHARE * (span.1 - span.0)
+    }
+
+    /// The opposite of [`Self::worked`], if the CPU time is known.
+    fn idled(&self, index: usize, span: (f64, f64)) -> bool {
+        self.processes[index].measured && !self.worked(index, span)
+    }
+
+    /// The process ended by itself until `ms`, so it had something to do. A server has to
+    /// be stopped, which usually shows in its exit code.
+    fn finished(&self, index: usize, ms: f64) -> bool {
+        let process = &self.processes[index];
+        process.exited && self.spans[index].1 <= ms && process.exit_code.unwrap_or(0) == 0
+    }
+
+    /// The process was still running at the end of the measurement, and `other` was not.
+    fn outlived(&self, index: usize, other: usize) -> bool {
+        !self.processes[index].exited && self.processes[other].exited
+    }
+
+    /// Processes that run next to their parent without being waited for: console hosts,
+    /// and service processes that idle for most of the life of a busy parent, such as
+    /// the one esbuild keeps or the resource tracker of Python's multiprocessing.
+    fn helpers(&self) -> Vec<bool> {
+        let mut has_children = vec![false; self.processes.len()];
+        self.parents.iter().flatten().for_each(|&p| has_children[p] = true);
+        let idles_beside_parent = |i: usize| {
+            self.parents[i].is_some_and(|parent| {
+                let (life, cpu) = (self.duration_ms(parent), self.cpu_ms(parent));
+                !has_children[i]
+                    && self.processes[i].measured
+                    && cpu >= 0.5 * life
+                    && self.duration_ms(i) >= 0.5 * life
+                    && self.cpu_ms(i) < 0.1 * cpu
+            })
+        };
+        (0..self.processes.len())
+            .map(|i| is_console_host(&self.processes[i]) || idles_beside_parent(i))
+            .collect()
+    }
+
     fn duration_ms(&self, index: usize) -> f64 {
         let (start, end) = self.spans[index];
         end - start
     }
 
     fn cpu_ms(&self, index: usize) -> f64 {
-        sane_ms(self.processes[index].cpu_total_ms())
+        cpu_ms(&self.processes[index])
     }
 
-    /// The CPU time used until certain points in time, from the start to the end of the
-    /// process. Both values ascend, whatever the samples look like.
-    fn cpu_curve(&self, index: usize) -> Vec<(f64, f64)> {
-        let (start_ms, end_ms) = self.spans[index];
-        let total = self.cpu_ms(index);
-        let mut last = (start_ms, 0.0);
-        let mut curve = vec![last];
-        for &(ms, cpu) in &self.processes[index].cpu_samples {
-            if ms > last.0 && ms < end_ms && cpu >= last.1 {
-                // Samples are rounded, so they can exceed the total a little.
-                last = (ms, cpu.min(total));
-                curve.push(last);
-            }
-        }
-        curve.push((end_ms, total));
-        curve
+    /// CPU time that a process used during `span`.
+    fn cpu_during(&self, index: usize, span: (f64, f64)) -> f64 {
+        let used_until = |ms: f64| value_at(&self.cpu[index], ms);
+        // Rounding must not make it negative.
+        (used_until(span.1) - used_until(span.0)).max(0.0)
     }
 
     fn compare_starts(&self, a: usize, b: usize) -> std::cmp::Ordering {
@@ -289,7 +372,7 @@ impl<'a> Tree<'a> {
             .reduce(|a, b| if self.duration_ms(b) > self.duration_ms(a) { b } else { a })
             .unwrap_or(self.root);
         let intervals: Vec<(f64, f64)> = members.iter().map(|&m| self.spans[m]).collect();
-        let cpu_pieces = members.iter().flat_map(|&m| pieces(&self.cpu_curve(m))).collect();
+        let cpu_pieces = members.iter().flat_map(|&m| pieces(&self.cpu[m])).collect();
         let processes = || members.iter().map(|&m| &self.processes[m]);
         let label = &self.labels[longest];
         let lane = Lane {
@@ -303,6 +386,7 @@ impl<'a> Tree<'a> {
             cpu_ms: members.iter().map(|&m| self.cpu_ms(m)).sum(),
             peak_rss_bytes: processes().map(|p| p.peak_rss_bytes).max().unwrap_or(0),
             io_bytes: processes().fold(0, |sum, p| sum.saturating_add(p.io_bytes)),
+            measured: processes().all(|p| p.measured),
             most_at_once: most_at_once(&intervals),
             intervals,
             cpu_pieces,
@@ -397,11 +481,18 @@ fn clamp_ms(ms: f64, max: f64) -> f64 {
     }
 }
 
-/// Time covered by at least one interval. Needs intervals sorted by their start.
-fn union_ms(sorted: &[(f64, f64)]) -> f64 {
+/// The time that two intervals have in common, if there is any.
+fn overlap(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
+    Some((a.0.max(b.0), a.1.min(b.1))).filter(|(start, end)| end > start)
+}
+
+/// Time covered by at least one interval.
+fn union_ms(intervals: &[(f64, f64)]) -> f64 {
+    let mut sorted = intervals.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut total = 0.0;
     let mut covered_to = f64::NEG_INFINITY;
-    for &(start, end) in sorted {
+    for (start, end) in sorted {
         if end > covered_to {
             total += end - start.max(covered_to);
             covered_to = end;
@@ -425,13 +516,34 @@ fn most_at_once(intervals: &[(f64, f64)]) -> usize {
     most.max().unwrap_or(0).max(1) as usize
 }
 
+fn cpu_ms(process: &ProcessSpan) -> f64 {
+    sane_ms(process.cpu_total_ms())
+}
+
+/// The CPU time a process used until certain points in time, from the start to the end of
+/// its `span`. Both values ascend, whatever the samples look like.
+fn cpu_curve(process: &ProcessSpan, span: (f64, f64)) -> Vec<(f64, f64)> {
+    let total = cpu_ms(process);
+    let mut last = (span.0, 0.0);
+    let mut curve = vec![last];
+    for &(ms, cpu) in &process.cpu_samples {
+        if ms > last.0 && ms < span.1 && cpu >= last.1 {
+            // Samples are rounded, so they can exceed the total a little.
+            last = (ms, cpu.min(total));
+            curve.push(last);
+        }
+    }
+    curve.push((span.1, total));
+    curve
+}
+
 fn pieces(curve: &[(f64, f64)]) -> Vec<CpuPiece> {
     let piece =
         |p: &[(f64, f64)]| CpuPiece { start_ms: p[0].0, end_ms: p[1].0, cpu_ms: p[1].1 - p[0].1 };
     curve.windows(2).map(piece).collect()
 }
 
-/// Value of a [`Tree::cpu_curve`] at a point in time.
+/// Value of a [`cpu_curve`] at a point in time.
 fn value_at(curve: &[(f64, f64)], ms: f64) -> f64 {
     match curve.partition_point(|p| p.0 <= ms) {
         0 => 0.0,
@@ -553,8 +665,8 @@ pub fn find_stalls(
     windows
         .into_iter()
         .map(|w| {
-            let (cpu_ms, active_processes) =
-                activity.as_ref().map_or((0.0, Vec::new()), |a| a.during(&w));
+            let (cpu_ms, (active_processes, more_groups)) =
+                activity.as_ref().map_or_else(Default::default, |a| a.during(&w));
             let text =
                 |l: &TimedLine| Some(l.text.trim()).filter(|t| !t.is_empty()).map(str::to_string);
             StallEvent {
@@ -566,7 +678,7 @@ pub fn find_stalls(
                 redraws: lines.get(w.line).map_or(0, |l| l.redraws),
                 cpu_ms,
                 active_processes,
-                more_groups: 0,
+                more_groups,
             }
         })
         .collect()
@@ -611,131 +723,169 @@ struct Active {
     start_ms: f64,
     end_ms: f64,
     cpu_ms: f64,
+    /// Time it did not just wait for other processes.
+    own_ms: f64,
 }
 
 impl Active {
+    fn span(&self) -> (f64, f64) {
+        (self.start_ms, self.end_ms)
+    }
+
     fn overlap_ms(&self) -> f64 {
         self.end_ms - self.start_ms
     }
 }
 
+/// Processes with the same name as an explanation of a stall.
+struct Suspect {
+    group: StallContributor,
+    /// See [`Active::own_ms`].
+    own_ms: f64,
+    /// See [`Activity::stood_by`].
+    stood_by: bool,
+}
+
 /// Answers what the processes did during a window.
 struct Activity<'a> {
     tree: Tree<'a>,
-    /// See [`Tree::helpers`].
-    helpers: Vec<bool>,
-    /// See [`Tree::cpu_curve`].
-    cpu: Vec<Vec<(f64, f64)>>,
-}
-
-impl Tree<'_> {
-    /// Processes that run next to their parent without being waited for: console hosts,
-    /// and service processes that idle for most of the life of a busy parent, such as
-    /// the one esbuild keeps or the resource tracker of Python's multiprocessing.
-    fn helpers(&self) -> Vec<bool> {
-        let mut has_children = vec![false; self.processes.len()];
-        self.parents.iter().flatten().for_each(|&p| has_children[p] = true);
-        let idles_beside_parent = |i: usize| {
-            self.parents[i].is_some_and(|parent| {
-                let (life, cpu) = (self.duration_ms(parent), self.cpu_ms(parent));
-                !has_children[i]
-                    && cpu >= 0.5 * life
-                    && self.duration_ms(i) >= 0.5 * life
-                    && self.cpu_ms(i) < 0.1 * cpu
-            })
-        };
-        (0..self.processes.len())
-            .map(|i| is_console_host(&self.processes[i]) || idles_beside_parent(i))
-            .collect()
-    }
+    /// See [`Tree::waited_for`].
+    waited_for: Vec<Vec<usize>>,
 }
 
 impl<'a> Activity<'a> {
     /// `processes` must not be empty.
     fn new(processes: &'a [ProcessSpan], wall_ms: f64) -> Self {
         let tree = Tree::new(processes, wall_ms);
-        let cpu = (0..processes.len()).map(|i| tree.cpu_curve(i)).collect();
-        Self { helpers: tree.helpers(), cpu, tree }
+        Self { waited_for: tree.waited_for(), tree }
     }
 
-    /// CPU time of the whole tree during the window, and what the command waited for.
-    fn during(&self, window: &Window) -> (f64, Vec<StallContributor>) {
+    /// CPU time of the whole tree during the window, and what the command waited for, as
+    /// in [`most_relevant`].
+    fn during(&self, window: &Window) -> (f64, (Vec<StallContributor>, u32)) {
         let tree = &self.tree;
+        let whole = (window.start_ms, window.end_ms);
         let mut tree_cpu_ms = 0.0;
         let mut active = Vec::new();
-        for (index, &(start, end)) in tree.spans.iter().enumerate() {
-            let used_until = |ms: f64| value_at(&self.cpu[index], ms);
-            // Rounding must not make it negative.
-            let cpu_ms = (used_until(window.end_ms) - used_until(window.start_ms)).max(0.0);
+        for (index, &span) in tree.spans.iter().enumerate() {
+            let cpu_ms = tree.cpu_during(index, whole);
             tree_cpu_ms += cpu_ms;
-            let (start_ms, end_ms) = (start.max(window.start_ms), end.min(window.end_ms));
-            if end_ms > start_ms {
-                active.push(Active { index, start_ms, end_ms, cpu_ms });
+            if let Some((start_ms, end_ms)) = overlap(span, whole) {
+                let own_ms = self.own_ms(index, (start_ms, end_ms), cpu_ms);
+                active.push(Active { index, start_ms, end_ms, cpu_ms, own_ms });
             }
         }
         active.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
 
-        // What the children of each process cover, sorted by start.
-        let mut children: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
-        for child in active.iter().filter(|a| !self.helpers[a.index]) {
-            if let Some(parent) = tree.parents[child.index] {
-                children.entry(parent).or_default().push((child.start_ms, child.end_ms));
-            }
-        }
-        let waited = |a: &Active| {
-            children.get(&a.index).is_some_and(|spans| {
-                let clipped: Vec<(f64, f64)> = spans
-                    .iter()
-                    .map(|s| (s.0.max(a.start_ms), s.1.min(a.end_ms)))
-                    .filter(|s| s.1 > s.0)
-                    .collect();
-                union_ms(&clipped) >= WAITED_SHARE * a.overlap_ms()
-            })
-        };
-        let worked = |a: &Active| a.cpu_ms >= WORKED_SHARE * a.overlap_ms();
         let is_host = |a: &Active| is_console_host(&tree.processes[a.index]);
         let only_hosts = active.iter().all(is_host);
-        // Never removes everything: the tree has no cycles, so some active process
-        // has no active child.
-        active.retain(|a| (worked(a) || !waited(a)) && (only_hosts || !is_host(a)));
+        // Never removes everything: the tree has no cycles, so some active process waited
+        // for no other active one.
+        active.retain(|a| a.own_ms >= OWN_SHARE * a.overlap_ms() && (only_hosts || !is_host(a)));
 
-        let groups = group_by_name(active, |a| &tree.labels[a.index].name);
-        let contributors = groups.into_iter().map(|(name, members)| {
-            let spans: Vec<(f64, f64)> = members.iter().map(|m| (m.start_ms, m.end_ms)).collect();
+        let groups = group_by_name(&active, |a| &tree.labels[a.index].name);
+        let suspects = groups.into_iter().map(|(name, members)| {
+            let spans: Vec<(f64, f64)> = members.iter().map(|m| m.span()).collect();
             let longest = members
                 .iter()
                 .reduce(|a, b| if b.overlap_ms() > a.overlap_ms() { b } else { a })
                 .map(|m| m.index);
-            StallContributor {
+            let overlap_ms = union_ms(&spans).min(window.duration_ms());
+            let group = StallContributor {
                 name: name.clone(),
                 detail: longest.and_then(|i| tree.labels[i].detail.clone()),
                 count: members.len(),
-                overlap_ms: union_ms(&spans).min(window.duration_ms()),
+                overlap_ms,
                 cpu_ms: members.iter().map(|m| m.cpu_ms).sum(),
                 measured: members.iter().all(|m| tree.processes[m.index].measured),
+            };
+            Suspect {
+                group,
+                own_ms: members.iter().map(|m| m.own_ms).sum::<f64>().min(overlap_ms),
+                stood_by: members.iter().all(|m| self.stood_by(m, &active, window)),
             }
         });
-        (tree_cpu_ms, most_relevant(contributors.collect(), window.duration_ms()))
+        (tree_cpu_ms, most_relevant(suspects.collect(), window.duration_ms()))
+    }
+
+    /// The time within `span` in which a process did something itself: it waited for no
+    /// other process, or it worked while it did.
+    fn own_ms(&self, index: usize, span: (f64, f64), cpu_ms: f64) -> f64 {
+        let others = self.waited_for[index].iter();
+        let waits: Vec<(f64, f64)> =
+            others.filter_map(|&other| self.tree.wait(index, other, span)).collect();
+        let duration_ms = span.1 - span.0;
+        (duration_ms - union_ms(&waits)).max(cpu_ms).min(duration_ms)
+    }
+
+    /// Idle next to something else that the command waited for, as a server is that a script
+    /// starts for its tests: whoever started it worked meanwhile, or others came and went,
+    /// or it idled in the background until after the end of the command.
+    fn stood_by(&self, a: &Active, active: &[Active], window: &Window) -> bool {
+        let tree = &self.tree;
+        if !tree.idled(a.index, a.span()) {
+            return false;
+        }
+        if tree.outlived(a.index, tree.root) {
+            return true;
+        }
+        // Such as a download next to a loop that polls for it.
+        if tree.finished(a.index, window.end_ms) {
+            return false;
+        }
+        if tree.ancestors(a.index).any(|p| tree.worked(p, a.span())) {
+            return true;
+        }
+        let (start_ms, end_ms) = tree.spans[a.index];
+        let came_and_went = |other: &&Active| {
+            let (start, end) = tree.spans[other.index];
+            // What it started itself says nothing about it.
+            start >= start_ms && end < end_ms && !tree.ancestors(other.index).any(|p| p == a.index)
+        };
+        let others: Vec<(f64, f64)> =
+            active.iter().filter(came_and_went).map(Active::span).collect();
+        let last_ms = others.iter().fold(0.0, |last: f64, o| last.max(o.1));
+        // One that is the last to finish was needed, even if it failed.
+        let alone_ms = a.end_ms - last_ms;
+        union_ms(&others) >= 0.5 * a.overlap_ms()
+            && (end_ms > window.end_ms || alone_ms < NEGLIGIBLE_SHARE * window.duration_ms())
     }
 }
 
-/// Order by overlap, but let CPU time decide between groups with a similar overlap.
-fn most_relevant(mut groups: Vec<StallContributor>, window_ms: f64) -> Vec<StallContributor> {
-    groups.sort_by(|a, b| b.overlap_ms.total_cmp(&a.overlap_ms));
+/// The groups that explain a stall best, and how many more there are. Those that did
+/// something themselves for the longest time come first, but CPU time decides between
+/// similar times.
+fn most_relevant(mut suspects: Vec<Suspect>, window_ms: f64) -> (Vec<StallContributor>, u32) {
+    suspects.sort_by(|a, b| b.own_ms.total_cmp(&a.own_ms));
     // Comparing "similar" pairwise would not be a consistent order, so form tiers.
     let mut from = 0;
-    while from < groups.len() {
-        let similar = groups[from].overlap_ms * (1.0 - SIMILAR_SHARE);
-        let tier = groups[from..].iter().take_while(|g| g.overlap_ms >= similar).count();
-        groups[from..from + tier].sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms));
+    while from < suspects.len() {
+        let similar = suspects[from].own_ms * (1.0 - SIMILAR_SHARE);
+        let tier = suspects[from..].iter().take_while(|s| s.own_ms >= similar).count();
+        suspects[from..from + tier].sort_by(|a, b| b.group.cpu_ms.total_cmp(&a.group.cpu_ms));
         from += tier;
     }
-    let notable = |g: &StallContributor| g.overlap_ms >= NEGLIGIBLE_SHARE * window_ms;
-    if groups.iter().any(notable) {
+    suspects.sort_by_key(|s| s.stood_by);
+    let mut groups: Vec<StallContributor> = suspects.into_iter().map(|s| s.group).collect();
+
+    // Many short ones can make up a stall together.
+    let least_ms = NEGLIGIBLE_SHARE * window_ms;
+    let notable = |g: &StallContributor| g.overlap_ms >= least_ms;
+    let short_ms: f64 = groups.iter().filter(|g| !notable(g)).map(|g| g.overlap_ms).sum();
+    if short_ms < least_ms && groups.iter().any(notable) {
         groups.retain(notable);
     }
-    groups.truncate(MAX_CONTRIBUTORS);
-    groups
+
+    let more = groups.len().saturating_sub(MAX_CONTRIBUTORS);
+    if more > 0 {
+        // Whoever reads the list must see that the CPU time of a process is unknown.
+        let last = MAX_CONTRIBUTORS - 1;
+        if let Some(unknown) = groups[last..].iter().position(|g| !g.measured) {
+            groups.swap(last, last + unknown);
+        }
+        groups.truncate(MAX_CONTRIBUTORS);
+    }
+    (groups, more as u32)
 }
 
 pub fn stall_hint(stall: &StallEvent) -> StallHint {
@@ -743,6 +893,8 @@ pub fn stall_hint(stall: &StallEvent) -> StallHint {
         StallHint::Mixed
     } else if stall.cpu_ms >= 0.7 * stall.duration_ms {
         StallHint::CpuBound
+    } else if stall.active_processes.iter().any(|p| !p.measured) {
+        StallHint::Unknown
     } else if stall.cpu_ms <= 0.1 * stall.duration_ms {
         StallHint::Waiting
     } else {
@@ -1105,9 +1257,47 @@ mod tests {
             span(3, Some(2), "node", 20.0, 995.0),
         ];
         assert_eq!(names(&silent_run(&all, 1_000.0)), [("node", 1)]);
-        // Here the child explains only half of the time.
-        let all = [idle(span(1, None, "npm", 0.0, 1_000.0)), span(2, Some(1), "node", 0.0, 500.0)];
-        assert_eq!(names(&silent_run(&all, 1_000.0)), [("npm", 1), ("node", 1)]);
+        // Here the child does not explain all of the time.
+        let with_child = |end_ms: f64| {
+            let parent = idle(span(1, None, "npm", 0.0, 1_000.0));
+            silent_run(&[parent, span(2, Some(1), "node", 0.0, end_ms)], 1_000.0)
+        };
+        assert_eq!(names(&with_child(600.0)), [("node", 1), ("npm", 1)]);
+        assert_eq!(names(&with_child(400.0)), [("npm", 1), ("node", 1)]);
+    }
+
+    #[test]
+    fn programs_started_by_a_short_lived_process_are_named() {
+        // Git Bash runs `sleep 3` and then `cc | cat` like this.
+        let all = [
+            idle(span(1, None, "bash", 0.0, 5_000.0)),
+            idle(span(2, Some(1), "bash", 40.0, 60.0)),
+            idle(span(3, Some(2), "sleep", 55.0, 3_070.0)),
+            idle(span(4, Some(1), "bash", 3_080.0, 3_100.0)),
+            idle(span(5, Some(1), "bash", 3_080.0, 3_100.0)),
+            span(6, Some(4), "cc", 3_095.0, 4_950.0),
+            idle(span(7, Some(5), "cat", 3_095.0, 4_960.0)),
+        ];
+        let lines = [line(3_075.0, 3_075.0, "slept"), line(5_000.0, 1_925.0, "built")];
+        let stalls = find_stalls(&lines, &all, 5_000.0, 500.0, 5);
+        assert_eq!(names(&stalls[0]), [("sleep", 1)]);
+        assert_eq!(names(&stalls[1]), [("cc", 1), ("cat", 1)]);
+    }
+
+    #[test]
+    fn nobody_waits_for_a_service_that_outlives_everything() {
+        // The script sleeps itself, next to a server that its parent has left behind.
+        let all = [
+            idle(span(1, None, "script", 0.0, 1_000.0)),
+            idle(span(2, Some(1), "launcher", 10.0, 30.0)),
+            idle(span(3, Some(2), "server", 20.0, 1_000.0)),
+        ];
+        let want = vec![("script", 1), ("server", 1)];
+        assert_eq!(names(&silent_run(&all, 1_000.0)), want);
+        // This one is a child of the script itself and still runs when that has ended.
+        let server =
+            ProcessSpan { exited: false, ..idle(span(2, Some(1), "server", 0.0, 1_000.0)) };
+        assert_eq!(names(&silent_run(&[all[0].clone(), server], 1_000.0)), want);
     }
 
     #[test]
@@ -1120,8 +1310,203 @@ mod tests {
             silent_run(&all, 1_000.0)
         };
         assert_eq!(names(&with_parent_cpu(1_000.0)), [("main", 1), ("child", 1)]);
-        assert_eq!(names(&with_parent_cpu(210.0)), [("main", 1), ("child", 1)]);
+        assert_eq!(names(&with_parent_cpu(210.0)), [("child", 1), ("main", 1)]);
         assert_eq!(names(&with_parent_cpu(190.0)), [("child", 1)]);
+    }
+
+    #[test]
+    fn the_longest_step_comes_first() {
+        // The command does a part itself and starts a child for the rest.
+        let split = |own_ms: f64, cpu_ms: f64| {
+            let all = [
+                sampled(span(1, None, "main", 0.0, 1_000.0), cpu_ms, &[(own_ms, cpu_ms)]),
+                span(2, Some(1), "child", own_ms, 1_000.0),
+            ];
+            names(&silent_run(&all, 1_000.0))[0].0.to_string()
+        };
+        for cpu_ms in [1.0, 300.0] {
+            assert_eq!(split(300.0, cpu_ms), "child");
+            assert_eq!(split(700.0, cpu_ms), "main");
+        }
+    }
+
+    #[test]
+    fn idle_servers_come_after_the_work_next_to_them() {
+        let server = |start, end| idle(span(2, Some(1), "server", start, end));
+        let run = |server: ProcessSpan, end_ms: f64| {
+            let e2e = idle(span(1, None, "e2e", 0.0, 4_300.0));
+            let all = [
+                ProcessSpan { exited: server.exited, ..e2e },
+                server,
+                span(3, Some(1), "compile", 60.0, 1_060.0),
+                span(4, Some(1), "lint", 1_070.0, 4_200.0),
+            ];
+            let lines = [line(50.0, 50.0, "server started"), line(end_ms, end_ms - 50.0, "passed")];
+            find_stalls(&lines, &all, 4_300.0, 2_000.0, 1).remove(0)
+        };
+        let want = [("lint", 1), ("compile", 1), ("server", 1)];
+        assert_eq!(names(&run(server(40.0, 4_290.0), 4_210.0)), want);
+        // Nothing was printed before the server was stopped.
+        let stopped = ProcessSpan { exit_code: Some(1), ..server(40.0, 4_215.0) };
+        assert_eq!(names(&run(stopped, 4_300.0)), want);
+        // Everything was still running when the measurement was interrupted.
+        let running = ProcessSpan { exited: false, exit_code: None, ..server(40.0, 4_300.0) };
+        assert_eq!(names(&run(running, 4_300.0)), want);
+        // It takes a part in the work here.
+        let busy = sampled(server(40.0, 4_290.0), 1_000.0, &[]);
+        assert_eq!(names(&run(busy, 4_210.0))[0].0, "server");
+        // Nobody knows what this one did.
+        let foreign = ProcessSpan { measured: false, ..server(40.0, 4_290.0) };
+        assert_eq!(names(&run(foreign, 4_210.0))[0].0, "server");
+    }
+
+    #[test]
+    fn a_server_with_a_short_child_is_still_idle() {
+        let all = [
+            idle(span(1, None, "e2e", 0.0, 4_300.0)),
+            idle(span(2, Some(1), "server", 40.0, 4_290.0)),
+            span(3, Some(2), "git", 70.0, 110.0),
+            span(4, Some(1), "compile", 60.0, 1_060.0),
+            span(5, Some(1), "lint", 1_070.0, 4_200.0),
+        ];
+        let lines = [line(50.0, 50.0, "server started"), line(4_210.0, 4_160.0, "passed")];
+        let s = find_stalls(&lines, &all, 4_300.0, 2_000.0, 1).remove(0);
+        assert_eq!(names(&s), [("lint", 1), ("compile", 1), ("server", 1)]);
+        // But what it starts itself is no work next to it.
+        let all = [
+            idle(span(1, None, "main", 0.0, 1_000.0)),
+            idle(span(2, Some(1), "poller", 0.0, 1_000.0)),
+            idle(span(3, Some(2), "sh", 0.0, 5.0)),
+            span(4, Some(3), "check", 0.0, 550.0),
+            span(5, Some(1), "other", 560.0, 860.0),
+        ];
+        let lines = [line(900.0, 900.0, "x")];
+        let s = find_stalls(&lines, &all, 1_000.0, 500.0, 1).remove(0);
+        assert_eq!(names(&s), [("check", 1), ("poller", 1), ("other", 1)]);
+    }
+
+    #[test]
+    fn an_idle_server_comes_after_the_parent_that_works() {
+        // A test runner that does the tests in its own process.
+        let run = |parent: ProcessSpan, server: ProcessSpan| {
+            let npm = ProcessSpan {
+                end_ms: server.end_ms,
+                exit_code: server.exit_code,
+                ..idle(span(2, Some(1), "npm", 90.0, 990.0))
+            };
+            let all = [parent, npm, server];
+            let lines = [line(100.0, 100.0, "server started"), line(950.0, 850.0, "passed")];
+            names(&find_stalls(&lines, &all, 1_000.0, 500.0, 1)[0])[0].0.to_string()
+        };
+        let tests =
+            |cpu_ms, samples| sampled(span(1, None, "tests", 0.0, 1_000.0), cpu_ms, samples);
+        let server = idle(span(3, Some(2), "server", 95.0, 990.0));
+        for cpu_ms in [130.0, 280.0] {
+            assert_eq!(run(tests(cpu_ms, &[]), server.clone()), "tests");
+        }
+        // The parent did all of its work before.
+        assert_eq!(run(tests(280.0, &[(100.0, 270.0)]), server.clone()), "server");
+        // It ended by itself, so it had something to do.
+        let download = ProcessSpan { end_ms: 940.0, ..server.clone() };
+        assert_eq!(run(tests(280.0, &[]), download.clone()), "server");
+        let stopped = ProcessSpan { exit_code: Some(143), ..download };
+        assert_eq!(run(tests(280.0, &[]), stopped), "tests");
+    }
+
+    #[test]
+    fn an_idle_server_comes_after_a_short_step_if_the_parent_works() {
+        let run = |samples| {
+            let all = [
+                sampled(span(1, None, "tests", 0.0, 1_000.0), 280.0, samples),
+                idle(span(2, Some(1), "server", 95.0, 990.0)),
+                span(3, Some(1), "step", 200.0, 580.0),
+            ];
+            let lines = [line(100.0, 100.0, "server started"), line(950.0, 850.0, "passed")];
+            find_stalls(&lines, &all, 1_000.0, 500.0, 1).remove(0)
+        };
+        assert_eq!(names(&run(&[])), [("tests", 1), ("step", 1), ("server", 1)]);
+        // The parent did all of its work before, and the step is not enough.
+        assert_eq!(names(&run(&[(100.0, 270.0)])), [("server", 1), ("step", 1)]);
+    }
+
+    #[test]
+    fn a_download_comes_before_the_loop_that_polls_for_it() {
+        let run = |exit_code| {
+            let mut all = vec![
+                idle(span(1, None, "sh", 0.0, 5_000.0)),
+                ProcessSpan { exit_code, ..idle(span(2, Some(1), "curl", 5.0, 4_950.0)) },
+            ];
+            all.extend((0..24).map(|i| {
+                let start = 10.0 + 205.0 * i as f64;
+                span(i + 3, Some(1), "sleep", start, start + 180.0)
+            }));
+            names(&silent_run(&all, 5_000.0))[0].0.to_string()
+        };
+        assert_eq!(run(Some(0)), "curl");
+        // macOS does not tell the exit code.
+        assert_eq!(run(None), "curl");
+        // A server that was stopped looks like this.
+        assert_eq!(run(Some(143)), "sleep");
+    }
+
+    #[test]
+    fn a_client_waits_for_the_daemon_that_it_leaves_behind() {
+        // The daemon works for 3 s, idles until 9 s and is still there at the end.
+        let run = |launcher: bool, lines: &[TimedLine]| {
+            let daemon_parent = if launcher { 3 } else { 2 };
+            let daemon = ProcessSpan {
+                exited: false,
+                ..span(4, Some(daemon_parent), "daemon", 300.0, 9_000.0)
+            };
+            let all = [
+                idle(span(1, None, "build", 0.0, 9_000.0)),
+                idle(span(2, Some(1), "client", 10.0, 8_000.0)),
+                idle(span(3, Some(2), "launcher", 290.0, 310.0)),
+                sampled(daemon, 3_000.0, &[(3_300.0, 3_000.0)]),
+            ];
+            let s = find_stalls(lines, &all, 9_000.0, 1_000.0, 1).remove(0);
+            names(&s)[0].0.to_string()
+        };
+        for launcher in [false, true] {
+            let lines = [line(3_310.0, 3_310.0, "built"), line(8_500.0, 1.0, "bye")];
+            assert_eq!(run(launcher, &lines), "daemon");
+            // Afterwards it is the client that waits for something else.
+            let lines = [line(3_310.0, 1.0, "built"), line(7_900.0, 4_590.0, "done")];
+            assert_eq!(run(launcher, &lines), "client");
+        }
+    }
+
+    #[test]
+    fn an_idle_server_matters_if_the_work_next_to_it_does_not() {
+        let step = |end_ms| {
+            let all = [
+                idle(span(1, None, "sh", 0.0, 1_000.0)),
+                idle(span(2, Some(1), "server", 0.0, 1_000.0)),
+                span(3, Some(1), "step", 10.0, end_ms),
+            ];
+            let line = [line(900.0, 900.0, "x")];
+            names(&find_stalls(&line, &all, 1_000.0, 500.0, 1)[0])[0].0.to_string()
+        };
+        assert_eq!((step(300.0).as_str(), step(600.0).as_str()), ("server", "step"));
+    }
+
+    #[test]
+    fn an_idle_process_that_finishes_last_was_needed() {
+        // A download next to a compiler that is done much earlier.
+        let all = [
+            idle(span(1, None, "make", 0.0, 1_000.0)),
+            idle(span(2, Some(1), "curl", 5.0, 990.0)),
+            span(3, Some(1), "cc", 10.0, 700.0),
+        ];
+        assert_eq!(names(&silent_run(&all, 1_000.0)), [("curl", 1), ("cc", 1)]);
+        // It failed at last.
+        let mut failed = all.clone();
+        failed[1].exit_code = Some(22);
+        assert_eq!(names(&silent_run(&failed, 1_000.0)), [("curl", 1), ("cc", 1)]);
+        // Here the compiler ended the wait, while the download went on.
+        let lines = [line(705.0, 705.0, "compiled")];
+        let s = find_stalls(&lines, &all, 1_000.0, 500.0, 1).remove(0);
+        assert_eq!(names(&s), [("cc", 1), ("curl", 1)]);
     }
 
     #[test]
@@ -1152,14 +1537,14 @@ mod tests {
         assert_eq!(names(&tight), [("sleep", 50)]);
         assert!(close(tight.active_processes[0].overlap_ms, 900.0));
         // With long pauses in between, the shell itself matters as well.
-        assert_eq!(names(&run(10.0)), [("sh", 1), ("sleep", 50)]);
+        assert_eq!(names(&run(8.0)), [("sh", 1), ("sleep", 50)]);
     }
 
     #[test]
     fn similar_overlaps_are_ordered_by_cpu() {
         let all = vec![
             idle(span(1, None, "sh", 0.0, 1_000.0)),
-            idle(span(2, Some(1), "watcher", 0.0, 1_000.0)),
+            sampled(span(2, Some(1), "watcher", 0.0, 1_000.0), 200.0, &[]),
             span(3, Some(1), "worker", 0.0, 970.0),
             span(4, Some(1), "short", 0.0, 500.0),
         ];
@@ -1172,14 +1557,82 @@ mod tests {
         let mut all = vec![idle(span(1, None, "sh", 0.0, 1_000.0))];
         all.extend((0..8).map(|i| span(i + 2, Some(1), &format!("t{i}"), 0.0, 1_000.0)));
         all.push(span(20, Some(1), "blip", 0.0, 2.0));
-        assert_eq!(silent_run(&all, 1_000.0).active_processes.len(), 4);
+        let s = silent_run(&all, 1_000.0);
+        assert_eq!((s.active_processes.len(), s.more_groups), (4, 4));
 
         let all = [
             idle(span(1, None, "sh", 0.0, 1_000.0)),
             span(2, Some(1), "node", 0.0, 990.0),
             span(3, Some(1), "blip", 0.0, 2.0),
         ];
-        assert_eq!(names(&silent_run(&all, 1_000.0)), [("node", 1)]);
+        let s = silent_run(&all, 1_000.0);
+        assert_eq!((names(&s), s.more_groups), (vec![("node", 1)], 0));
+    }
+
+    #[test]
+    fn steps_that_are_left_out_are_counted() {
+        // Each one is negligible from 21 on, but together they are all there is.
+        for n in [3, 12, 40] {
+            let step_ms = 1_000.0 / f64::from(n);
+            let mut all = vec![idle(span(1, None, "sh", 0.0, 1_000.0))];
+            all.extend((0..n).map(|i| {
+                let (id, start_ms) = (i as u64 + 2, f64::from(i) * step_ms);
+                // The first one is longer than the others.
+                let start_ms = if i == 1 { start_ms + step_ms / 4.0 } else { start_ms };
+                let end_ms = (f64::from(i + 1) + if i == 0 { 0.25 } else { 0.0 }) * step_ms;
+                span(id, Some(1), &format!("step{i}"), start_ms, end_ms)
+            }));
+            let s = silent_run(&all, 1_000.0);
+            assert_eq!(s.active_processes.len() + s.more_groups as usize, n as usize);
+            assert_eq!(s.active_processes[0].name, "step0");
+        }
+    }
+
+    #[test]
+    fn many_short_steps_next_to_a_long_one_are_counted() {
+        let run = |steps: u64| {
+            let mut all = vec![
+                idle(span(1, None, "sh", 0.0, 1_000.0)),
+                span(2, Some(1), "cc", 0.0, 1_000.0 - 20.0 * steps as f64),
+            ];
+            all.extend((0..steps).map(|i| {
+                let end_ms = 1_000.0 - 20.0 * i as f64;
+                span(i + 3, Some(1), &format!("step{i}"), end_ms - 20.0, end_ms)
+            }));
+            let s = silent_run(&all, 1_000.0);
+            (s.active_processes[0].name.clone(), s.active_processes.len(), s.more_groups)
+        };
+        assert_eq!(run(20), ("cc".to_string(), 4, 17));
+        // Two of them are not worth a mention.
+        assert_eq!(run(2), ("cc".to_string(), 1, 0));
+    }
+
+    #[test]
+    fn unknown_cpu_time_is_no_verdict() {
+        let foreign = |id, name: &str| ProcessSpan {
+            measured: false,
+            cpu_user_ms: 0.0,
+            cpu_kernel_ms: 0.0,
+            ..span(id, Some(1), name, 0.0, 1_000.0)
+        };
+        let root = idle(span(1, None, "sh", 0.0, 1_000.0));
+        let s = silent_run(&[root.clone(), foreign(2, "sudo")], 1_000.0);
+        assert!(!s.active_processes[0].measured);
+        assert_eq!(stall_hint(&s), StallHint::Unknown);
+        // What is known can be enough.
+        let busy = span(3, Some(1), "cc", 0.0, 1_000.0);
+        let s = silent_run(&[root.clone(), foreign(2, "sudo"), busy], 1_000.0);
+        assert_eq!(stall_hint(&s), StallHint::CpuBound);
+        // It is never among those that are only counted.
+        let mut all = vec![root, foreign(2, "sudo")];
+        all.extend(
+            (3..9).map(|i| sampled(span(i, Some(1), &format!("t{i}"), 0.0, 1_000.0), 20.0, &[])),
+        );
+        let s = silent_run(&all, 1_000.0);
+        assert_eq!((s.active_processes.len(), s.more_groups), (4, 3));
+        assert_eq!((stall_hint(&s), names(&s)[3]), (StallHint::Unknown, ("sudo", 1)));
+        let lanes = waterfall(&trace_of(all, 1_000.0), true, 0).lanes;
+        assert_eq!(lanes.iter().filter(|l| !l.measured).count(), 1);
     }
 
     #[test]
@@ -1259,7 +1712,7 @@ mod tests {
             (100.1, 70.0),
         ];
         let all = [sampled(span(1, None, "x", 10.0, 100.0), 60.0, &odd)];
-        let curve = Tree::new(&all, 100.0).cpu_curve(0);
+        let curve = Tree::new(&all, 100.0).cpu.remove(0);
         assert_eq!(curve, [(10.0, 0.0), (20.0, 30.0), (40.0, 60.0), (100.0, 60.0)]);
         let at = [0.0, 10.0, 15.0, 20.0, 30.0, 99.0, 200.0].map(|ms| value_at(&curve, ms));
         assert_eq!(at, [0.0, 0.0, 15.0, 30.0, 45.0, 60.0, 60.0]);
@@ -1320,6 +1773,7 @@ mod tests {
                     t.processes.iter().any(|p| p.start_ms.max(s.start_ms) < p.end_ms.min(s.end_ms));
                 assert!(!running || !s.active_processes.is_empty(), "seed {seed}");
                 assert!(s.active_processes.len() <= 4);
+                assert!(s.more_groups == 0 || s.active_processes.len() == 4, "seed {seed}");
                 for c in &s.active_processes {
                     assert!(c.count > 0 && c.overlap_ms > 0.0);
                     assert!(c.overlap_ms <= s.duration_ms + 1e-6, "seed {seed}");

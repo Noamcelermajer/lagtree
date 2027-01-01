@@ -8,10 +8,14 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-/// Regular files, including the app execution aliases in `WindowsApps`, which are
-/// reparse points that cannot be opened.
+/// Longer lines are refused by `cmd.exe`.
+const MAX_BATCH_LINE: usize = 8191;
+
+/// Regular files and links to them, including the app execution aliases in
+/// `WindowsApps`. Those are special reparse points that cannot be opened, so they only
+/// count as a file when they are not followed.
 fn is_runnable_file(path: &Path) -> bool {
-    path.is_file() || path.symlink_metadata().is_ok_and(|m| !m.is_dir())
+    path.is_file() || path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -47,7 +51,9 @@ pub(super) fn resolve_executable(cmd: &str) -> io::Result<PathBuf> {
         .collect();
 
     if cmd.contains(['\\', '/']) || Path::new(cmd).is_absolute() {
-        return probe_extensions(Path::new(cmd), &exts).ok_or_else(|| {
+        // `cmd.exe` takes forward slashes for options.
+        let path = PathBuf::from(cmd.replace('/', "\\"));
+        return probe_extensions(&path, &exts).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("command not found: {cmd}"))
         });
     }
@@ -104,6 +110,7 @@ pub(super) fn quote_win32_arg(arg: &str) -> String {
 
 fn system_cmd_exe() -> PathBuf {
     let mut buf = [0u16; 260];
+    // SAFETY: the length is the capacity of the buffer.
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if len == 0 || len >= buf.len() {
         return PathBuf::from(r"C:\Windows\System32\cmd.exe");
@@ -143,6 +150,12 @@ pub(super) fn build_batch_command_line(
         push_batch_arg(&mut line, arg);
     }
     line.push('"');
+    if line.encode_utf16().count() > MAX_BATCH_LINE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the command line is longer than cmd.exe allows ({MAX_BATCH_LINE} characters)"),
+        ));
+    }
     Ok((system_cmd_exe(), line))
 }
 
@@ -226,6 +239,31 @@ mod tests {
         assert!(cmd.to_string_lossy().to_ascii_lowercase().ends_with("cmd.exe"));
         let missing = resolve_executable("lagtree-no-such-command").unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn batch_line_has_a_limit() {
+        assert!(batch(&["x".repeat(8000).as_str()]).is_ok());
+        let err = batch(&["x".repeat(8192).as_str()]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn directories_are_not_commands() {
+        let dir = env::temp_dir().join(format!("lagtree-cmdline-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tool.exe")).unwrap();
+        std::fs::write(dir.join("tool.cmd"), "@echo ok").unwrap();
+        std::fs::write(dir.join("script"), "#!/bin/sh").unwrap();
+        let exts = [".exe".to_string(), ".cmd".to_string()];
+        let name =
+            |p: Option<PathBuf>| p.map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!(name(probe_extensions(&dir.join("tool"), &exts)).as_deref(), Some("tool.cmd"));
+        assert_eq!(name(probe_extensions(&dir.join("script"), &exts)).as_deref(), Some("script"));
+        assert_eq!(name(probe_extensions(&dir.join("other"), &exts)), None);
+        // `cmd.exe` would take what follows a forward slash for an option.
+        let slashes = dir.join("tool.cmd").to_string_lossy().replace('\\', "/");
+        assert_eq!(resolve_executable(&slashes).unwrap(), dir.join("tool.cmd"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

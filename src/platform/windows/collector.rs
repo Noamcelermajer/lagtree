@@ -24,7 +24,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
     QueryInformationJobObject, SetInformationJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
@@ -101,15 +101,17 @@ impl Job {
     pub fn set_kill_on_close(&self, yes: bool) -> io::Result<()> {
         // SAFETY: an all-zero limit struct is valid and means "no limits".
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        // Programs that explicitly leave their parent's job must keep working.
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK
-            | if yes { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 };
+        // Leaving the job is not allowed. MSYS programs such as Git Bash start all their
+        // children outside of it if they can, which would make those invisible.
+        limits.BasicLimitInformation.LimitFlags =
+            if yes { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 };
         self.set_info(JobObjectExtendedLimitInformation, &limits)
     }
 
     pub fn accounting(&self) -> io::Result<JobAccounting> {
         // SAFETY: plain-old-data struct filled in by the call below.
         let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the size passed along is the one of the struct for this class.
         check(unsafe {
             QueryInformationJobObject(
                 self.handle.raw(),

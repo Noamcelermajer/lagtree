@@ -5,6 +5,8 @@ use std::io::{self, IsTerminal};
 
 use crate::model::{RawRunOutcome, RunOptions};
 
+mod interrupts;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

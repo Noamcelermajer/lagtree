@@ -4,6 +4,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -21,6 +22,11 @@ use super::handle::OwnedHandle;
 
 const VK_MENU: u16 = 0x12;
 const CTRL_C: char = '\x03';
+/// Ctrl+Z on its own line is how consoles signal the end of input.
+pub(super) const END_OF_INPUT: &[u8] = b"\x1a\r";
+
+/// How long to wait for the keyboard thread to end.
+const JOIN_MAX: Duration = Duration::from_millis(250);
 
 fn std_handle(id: u32) -> Option<HANDLE> {
     // SAFETY: no preconditions; the returned handle is borrowed, not owned.
@@ -98,7 +104,10 @@ impl InputForwarder {
     pub fn start(pty: Arc<OwnedHandle>, on_ctrl_c: fn()) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut this = Self { stop: Arc::clone(&stop), thread: None, restore: None };
-        let Some(stdin) = std_handle(STD_INPUT_HANDLE) else { return this };
+        let Some(stdin) = std_handle(STD_INPUT_HANDLE) else {
+            let _ = write_all(&pty, END_OF_INPUT);
+            return this;
+        };
         let raw = stdin as usize;
 
         if let Some(mode) = console_mode(stdin) {
@@ -117,6 +126,8 @@ impl InputForwarder {
             if matches!(kind, FILE_TYPE_DISK | FILE_TYPE_PIPE | FILE_TYPE_CHAR) {
                 // Blocks until the other side closes, so it is never joined.
                 std::thread::spawn(move || forward_bytes(raw as HANDLE, &pty, &stop));
+            } else {
+                let _ = write_all(&pty, END_OF_INPUT);
             }
         }
         this
@@ -127,7 +138,12 @@ impl Drop for InputForwarder {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // Normally takes up to 50 ms. Another program reading the same console can
+            // snatch a key away, and then the thread stays blocked until the next one.
+            let begun = Instant::now();
+            while !t.is_finished() && begun.elapsed() < JOIN_MAX {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         if let Some((h, mode)) = self.restore.take() {
             // SAFETY: same console handle the mode was read from.
@@ -196,7 +212,7 @@ fn forward_keys(stdin: HANDLE, pty: &OwnedHandle, stop: &AtomicBool, on_ctrl_c: 
 /// Redirected input: a console program sees it as if it had been typed.
 fn forward_bytes(stdin: HANDLE, pty: &OwnedHandle, stop: &AtomicBool) {
     let mut buf = [0u8; 4096];
-    let mut any = false;
+    let mut typist = Typist::default();
     loop {
         let mut read = 0u32;
         // SAFETY: the buffer is valid for the given length.
@@ -206,18 +222,69 @@ fn forward_bytes(stdin: HANDLE, pty: &OwnedHandle, stop: &AtomicBool) {
         if ok == 0 || read == 0 || stop.load(Ordering::SeqCst) {
             break;
         }
-        any = true;
-        let typed: Vec<u8> = buf[..read as usize]
-            .iter()
-            .filter(|b| **b != b'\r')
-            .map(|b| if *b == b'\n' { b'\r' } else { *b })
-            .collect();
-        if write_all(pty, &typed).is_err() {
+        if write_all(pty, &typist.keys_for(&buf[..read as usize])).is_err() {
             return;
         }
     }
-    if any && !stop.load(Ordering::SeqCst) {
-        // Ctrl+Z on its own line is how consoles signal end of input.
-        let _ = write_all(pty, b"\x1a\r");
+    // Also if there was no input at all, e.g. `< NUL`: a program that reads would wait
+    // forever otherwise.
+    if !stop.load(Ordering::SeqCst) {
+        let _ = write_all(pty, typist.end());
+    }
+}
+
+/// Turns text into the keys that type it.
+#[derive(Default)]
+struct Typist {
+    last: Option<u8>,
+}
+
+impl Typist {
+    /// Enter is `\r`, whatever kind of newline the text has.
+    fn keys_for(&mut self, text: &[u8]) -> Vec<u8> {
+        let mut keys = Vec::with_capacity(text.len());
+        for &b in text {
+            match b {
+                b'\n' if self.last == Some(b'\r') => {}
+                b'\n' => keys.push(b'\r'),
+                _ => keys.push(b),
+            }
+            self.last = Some(b);
+        }
+        keys
+    }
+
+    fn end(&self) -> &'static [u8] {
+        match self.last {
+            None | Some(b'\r' | b'\n') => END_OF_INPUT,
+            // Ctrl+Z only counts at the start of a line.
+            Some(_) => b"\r\x1a\r",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_newline_is_one_enter() {
+        let text = b"a\r\nb\nc\rd\n\n\r\n\r\r\xc3\xa9";
+        for split in 0..text.len() {
+            let mut typist = Typist::default();
+            let mut keys = typist.keys_for(&text[..split]);
+            keys.extend(typist.keys_for(&text[split..]));
+            assert_eq!(keys, b"a\rb\rc\rd\r\r\r\r\r\xc3\xa9");
+        }
+    }
+
+    #[test]
+    fn input_ends_at_the_start_of_a_line() {
+        let mut typist = Typist::default();
+        assert_eq!(typist.end(), b"\x1a\r");
+        typist.keys_for(b"abc");
+        assert_eq!(typist.end(), b"\r\x1a\r");
+        typist.keys_for(b"def\n");
+        assert_eq!(typist.end(), b"\x1a\r");
     }
 }

@@ -5,6 +5,13 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// Remove escape sequences and control characters, and cut the result after
 /// `max_chars` characters (marked with `…`). Tabs become single spaces.
 pub fn strip_ansi(input: &str, max_chars: usize) -> String {
+    let mut out = strip_escapes(input, max_chars);
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// Like [`strip_ansi`], but blanks at the end are kept if nothing was cut.
+pub(crate) fn strip_escapes(input: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_chars + 4));
     let mut chars = input.chars().peekable();
     let mut count = 0usize;
@@ -58,9 +65,6 @@ pub fn strip_ansi(input: &str, max_chars: usize) -> String {
         out.push(ch);
         count += 1;
     }
-
-    let keep = out.trim_end().len();
-    out.truncate(keep);
     out
 }
 

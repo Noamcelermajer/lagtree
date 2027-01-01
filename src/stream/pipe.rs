@@ -4,13 +4,12 @@
 //! buffered until they are complete so that the gutter shows the right delta; very
 //! long lines and prompts without a newline are written through early.
 
-use std::collections::VecDeque;
-
 use unicode_width::UnicodeWidthStr;
 
 use super::ansi::{strip_ansi, truncate_display_width};
 use super::gutter::{GutterStyle, GUTTER_WIDTH};
 use super::recorder::Recorder;
+use super::sgr::SgrState;
 use super::{Display, OutputHandler, RecordedOutput, Sink};
 use crate::model::{RunOptions, StreamKind};
 
@@ -18,7 +17,7 @@ use crate::model::{RunOptions, StreamKind};
 const MAX_BUFFERED_LINE: usize = 64 * 1024;
 /// Bytes of a line kept for the recorded text.
 const MAX_TEXT_BYTES: usize = 4096;
-/// An unfinished line (a prompt) is shown after this much silence.
+/// An unfinished line (a prompt, or a row of dots) is shown after this time.
 const PARTIAL_AFTER_MS: f64 = 80.0;
 const STATUS_AFTER_MS: f64 = 400.0;
 
@@ -36,11 +35,13 @@ struct Lane {
     streaming: bool,
     /// The unfinished line is on screen and can be redrawn in place.
     shown: bool,
-    /// When the current line last received content.
+    /// More was added to the unfinished line since it was shown.
+    stale: bool,
+    /// When the current line received its first and its latest content.
+    started_ms: f64,
     content_ms: f64,
-    /// Escape sequences that recreate the colours active at the end of the last line.
+    /// Colours that were active at the end of what was written.
     sgr: SgrState,
-    last_byte: u8,
 }
 
 impl Lane {
@@ -54,9 +55,10 @@ impl Lane {
             redraws: 0,
             streaming: false,
             shown: false,
+            stale: false,
+            started_ms: 0.0,
             content_ms: 0.0,
             sgr: SgrState::default(),
-            last_byte: b'\n',
         }
     }
 
@@ -69,49 +71,6 @@ impl Lane {
     }
 }
 
-/// Remembers SGR sequences since the last reset so colours that span several lines
-/// survive the gutter in between.
-#[derive(Default)]
-struct SgrState(VecDeque<Vec<u8>>);
-
-impl SgrState {
-    fn scan(&mut self, bytes: &[u8]) {
-        let mut i = 0;
-        while let Some(off) = bytes[i..].windows(2).position(|w| w == b"\x1b[") {
-            let start = i + off;
-            let body = start + 2;
-            let Some(len) = bytes[body..].iter().position(|b| (0x40..=0x7e).contains(b)) else {
-                return;
-            };
-            let end = body + len;
-            if bytes[end] == b'm' {
-                let params = &bytes[body..end];
-                let reset = params.is_empty() || params == b"0" || params == b"00";
-                if reset || params.starts_with(b"0;") {
-                    self.0.clear();
-                }
-                if !reset {
-                    if self.0.len() == 16 {
-                        self.0.pop_front();
-                    }
-                    self.0.push_back(bytes[start..=end].to_vec());
-                }
-            }
-            i = end + 1;
-        }
-    }
-
-    fn is_active(&self) -> bool {
-        !self.0.is_empty()
-    }
-
-    fn write_to(&self, out: &mut Vec<u8>) {
-        for seq in &self.0 {
-            out.extend_from_slice(seq);
-        }
-    }
-}
-
 pub(crate) struct PipeTracker {
     style: GutterStyle,
     rec: Recorder,
@@ -120,6 +79,8 @@ pub(crate) struct PipeTracker {
     occupied: Option<usize>,
     status_shown: bool,
     last_output_ms: f64,
+    last_byte: u8,
+    last_lane: usize,
     cols: u16,
 }
 
@@ -137,6 +98,8 @@ impl PipeTracker {
             occupied: None,
             status_shown: false,
             last_output_ms: 0.0,
+            last_byte: b'\n',
+            last_lane: 0,
             cols: opts.term_cols.max(20),
         }
     }
@@ -190,37 +153,52 @@ impl PipeTracker {
     }
 
     fn content(&mut self, i: usize, run: &[u8], now_ms: f64, out: &mut Vec<u8>) {
-        if self.lanes[i].pending_cr {
+        let lane = &mut self.lanes[i];
+        if std::mem::take(&mut lane.pending_cr) && !lane.text.is_empty() {
             // A lone `\r`: the line is being overwritten.
-            let lane = &mut self.lanes[i];
-            lane.pending_cr = false;
             lane.redraws = lane.redraws.saturating_add(1);
             lane.line.clear();
             lane.text.clear();
-            if lane.streaming {
+            if std::mem::take(&mut lane.streaming) {
                 out.extend_from_slice(b"\r\n");
-                lane.streaming = false;
                 if self.occupied == Some(i) {
                     self.occupied = None;
                 }
             }
         }
-        let lane = &mut self.lanes[i];
+        if lane.text.is_empty() {
+            lane.started_ms = now_ms;
+        }
         lane.content_ms = now_ms;
+        lane.stale = true;
         let room = MAX_TEXT_BYTES.saturating_sub(lane.text.len());
         lane.text.extend_from_slice(&run[..run.len().min(room)]);
         if !lane.guttered() {
             return;
         }
         if lane.streaming {
-            lane.sgr.scan(run);
-            out.extend_from_slice(run);
+            self.stream_on(i, run, out);
             return;
         }
         lane.line.extend_from_slice(run);
         if lane.line.len() > MAX_BUFFERED_LINE {
             self.start_streaming(i, now_ms, out);
         }
+    }
+
+    /// Write more of a line that is not buffered any more.
+    fn stream_on(&mut self, i: usize, run: &[u8], out: &mut Vec<u8>) {
+        if self.lanes[i].live() && self.occupied != Some(i) {
+            // The other stream has ended the row in the meantime.
+            self.claim_row(i, out);
+            self.occupied = Some(i);
+            out.extend_from_slice(self.style.continuation().as_bytes());
+            if self.style.color {
+                self.lanes[i].sgr.write_to(out);
+            }
+        }
+        self.lanes[i].sgr.scan(run);
+        out.extend_from_slice(run);
     }
 
     fn end_line(&mut self, i: usize, now_ms: f64, newline: &[u8], out: &mut Vec<u8>) {
@@ -238,10 +216,14 @@ impl PipeTracker {
                 let line = std::mem::take(&mut lane.line);
                 lane.sgr.scan(&line);
             }
-            if self.style.color && self.lanes[i].sgr.is_active() {
-                out.extend_from_slice(b"\x1b[0m");
+            let lane = &self.lanes[i];
+            // A row of a streamed line can have been ended by the other stream.
+            if !(lane.streaming && lane.live() && self.occupied != Some(i)) {
+                if self.style.color && lane.sgr.is_active() {
+                    out.extend_from_slice(b"\x1b[0m");
+                }
+                out.extend_from_slice(newline);
             }
-            out.extend_from_slice(newline);
         }
 
         let lane = &mut self.lanes[i];
@@ -263,7 +245,9 @@ impl PipeTracker {
             return;
         }
         let text = String::from_utf8_lossy(&lane.line);
-        let width = strip_ansi(&text, MAX_BUFFERED_LINE).width();
+        // `strip_ansi` turns a tab into one blank, on screen it takes up to 8 columns.
+        let tabs = lane.line.iter().filter(|&&b| b == b'\t').count();
+        let width = strip_ansi(&text, MAX_BUFFERED_LINE).width() + 7 * tabs;
         if width + usize::from(GUTTER_WIDTH) >= usize::from(self.cols) {
             // Too wide to be redrawn in place. Progress bars are cut, text is not.
             if lane.redraws == 0 && !lane.pending_cr {
@@ -285,6 +269,7 @@ impl PipeTracker {
             }
         }
         self.lanes[i].shown = true;
+        self.lanes[i].stale = false;
         self.occupied = Some(i);
     }
 }
@@ -298,7 +283,8 @@ impl OutputHandler for PipeTracker {
         let Some(&last) = chunk.last() else { return };
         let i = lane_index(stream);
         self.last_output_ms = now_ms;
-        self.lanes[i].last_byte = last;
+        self.last_byte = last;
+        self.last_lane = i;
         if self.lanes[i].sink.display == Display::Raw {
             self.lanes[i].sink.write(chunk);
         }
@@ -317,29 +303,27 @@ impl OutputHandler for PipeTracker {
                 self.end_line(i, now_ms, newline, &mut out);
             } else {
                 self.lanes[i].pending_cr = true;
-                // Only worth drawing if this is not just the first half of a CRLF.
-                if rest.get(1) != Some(&b'\n') {
-                    self.show_partial(i, now_ms, &mut out);
-                }
             }
             rest = &rest[1..];
+        }
+        // Progress is shown right away, but only the latest state of it.
+        if self.lanes[i].redraws > 0 || self.lanes[i].pending_cr {
+            self.show_partial(i, now_ms, &mut out);
         }
         self.lanes[i].sink.write(&out);
     }
 
     fn on_tick(&mut self, now_ms: f64, active: &dyn Fn() -> String) {
-        let quiet = now_ms - self.last_output_ms;
-        if quiet < PARTIAL_AFTER_MS {
-            return;
-        }
         for i in 0..2 {
-            if !self.lanes[i].line.is_empty() && !self.lanes[i].shown && self.occupied.is_none() {
+            let lane = &self.lanes[i];
+            let due = now_ms - lane.started_ms >= PARTIAL_AFTER_MS && (!lane.shown || lane.stale);
+            if due && self.occupied.is_none_or(|o| o == i) {
                 let mut out = Vec::new();
                 self.show_partial(i, now_ms, &mut out);
                 self.lanes[i].sink.write(&out);
             }
         }
-        if quiet < STATUS_AFTER_MS {
+        if now_ms - self.last_output_ms < STATUS_AFTER_MS {
             return;
         }
         let gutter = self.style.first(self.rec.since_last(now_ms));
@@ -371,12 +355,12 @@ impl OutputHandler for PipeTracker {
             if !self.lanes[i].text.is_empty() || self.lanes[i].streaming {
                 self.end_line(i, now_ms, b"\n", &mut out);
             }
-            let lane = &mut self.lanes[i];
-            if lane.sink.display == Display::Raw && lane.sink.is_terminal && lane.last_byte != b'\n'
-            {
+            let sink = &mut self.lanes[i].sink;
+            let open = self.last_lane == i && self.last_byte != b'\n';
+            if sink.display == Display::Raw && sink.is_terminal && open {
                 out.extend_from_slice(b"\x1b[0m\n");
             }
-            lane.sink.write(&out);
+            sink.write(&out);
         }
     }
 
@@ -388,3 +372,6 @@ impl OutputHandler for PipeTracker {
         self.rec.take()
     }
 }
+
+#[cfg(test)]
+mod tests;

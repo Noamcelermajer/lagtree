@@ -1,6 +1,6 @@
 //! Stores the timed lines of a run with bounded memory.
 
-use super::ansi::strip_ansi;
+use super::ansi::strip_escapes;
 use super::RecordedOutput;
 use crate::model::{StreamKind, TimedLine};
 
@@ -44,8 +44,7 @@ impl Recorder {
         let ts_ms = ts_ms.max(self.last_ts_ms);
         let delta_ms = ts_ms - self.last_ts_ms;
         self.last_ts_ms = ts_ms;
-        let line =
-            TimedLine { ts_ms, delta_ms, stream, text: strip_ansi(raw, MAX_TEXT_CHARS), redraws };
+        let line = TimedLine { ts_ms, delta_ms, stream, text: clean(raw), redraws };
 
         // The hard limit keeps pathological output from growing memory without bound.
         let notable = delta_ms >= NOTABLE_GAP_MS && self.lines.len() < self.max_lines * 2;
@@ -64,12 +63,16 @@ impl Recorder {
     }
 
     /// The line changed on screen after it was completed.
-    pub fn update(&mut self, id: LineId, raw: &str) {
+    pub fn set_text(&mut self, id: LineId, raw: &str) {
+        let text = clean(raw);
+        if let Some(line) = self.lines.get_mut(id.0).filter(|_| !text.trim_end().is_empty()) {
+            line.text = text;
+        }
+    }
+
+    /// The line was erased or overwritten after it was completed.
+    pub fn redrawn(&mut self, id: LineId) {
         if let Some(line) = self.lines.get_mut(id.0) {
-            let text = strip_ansi(raw, MAX_TEXT_CHARS);
-            if !text.is_empty() {
-                line.text = text;
-            }
             line.redraws = line.redraws.saturating_add(1);
         }
     }
@@ -77,18 +80,26 @@ impl Recorder {
     /// Append the next row of a line that wrapped at the terminal edge.
     pub fn append(&mut self, id: LineId, raw: &str) {
         if let Some(line) = self.lines.get_mut(id.0) {
-            if !line.text.ends_with('…') {
-                line.text = strip_ansi(&format!("{}{}", line.text, raw), MAX_TEXT_CHARS);
+            // Anything longer was cut already.
+            if line.text.chars().count() <= MAX_TEXT_CHARS {
+                line.text = clean(&format!("{}{raw}", line.text));
             }
         }
     }
 
     pub fn take(&mut self) -> RecordedOutput {
-        RecordedOutput {
-            lines: std::mem::take(&mut self.lines),
-            dropped_lines: std::mem::take(&mut self.dropped),
+        let mut lines = std::mem::take(&mut self.lines);
+        for line in &mut lines {
+            line.text.truncate(line.text.trim_end().len());
         }
+        RecordedOutput { lines, dropped_lines: std::mem::take(&mut self.dropped) }
     }
+}
+
+/// Plain text, cut to the length that is stored. Blanks at the end stay until the
+/// recording is handed over, because more text may follow after a wrap.
+fn clean(raw: &str) -> String {
+    strip_escapes(raw, MAX_TEXT_CHARS)
 }
 
 #[cfg(test)]
@@ -121,9 +132,26 @@ mod tests {
     fn redraw_updates_text() {
         let mut r = Recorder::new(3);
         let (_, id) = r.push(StreamKind::Pty, 1.0, "0%", 2);
-        r.update(id.unwrap(), "\x1b[32m100%\x1b[0m");
+        r.set_text(id.unwrap(), "\x1b[32m100%\x1b[0m");
+        r.redrawn(id.unwrap());
+        // Erasing a line does not erase it from the recording.
+        r.set_text(id.unwrap(), "  ");
         let out = r.take();
         assert_eq!(out.lines[0].text, "100%");
         assert_eq!(out.lines[0].redraws, 3);
+    }
+
+    #[test]
+    fn wrapped_rows_are_joined() {
+        let mut r = Recorder::new(3);
+        let (_, id) = r.push(StreamKind::Pty, 1.0, "one ", 0);
+        r.append(id.unwrap(), "two… ");
+        r.append(id.unwrap(), "three  ");
+        let (_, long) = r.push(StreamKind::Pty, 1.0, &"x".repeat(MAX_TEXT_CHARS), 0);
+        r.append(long.unwrap(), "y");
+        r.append(long.unwrap(), "z");
+        let out = r.take();
+        assert_eq!(out.lines[0].text, "one two… three");
+        assert_eq!(out.lines[1].text, format!("{}…", "x".repeat(MAX_TEXT_CHARS)));
     }
 }

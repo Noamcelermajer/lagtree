@@ -10,12 +10,15 @@ mod gutter;
 mod pipe;
 mod pty;
 mod recorder;
+mod scanner;
+mod sgr;
+#[cfg(test)]
+mod test_util;
 
 use std::io::{IsTerminal, Write};
 
 use crate::model::{IoMode, RunOptions, StreamKind, TimedLine};
 
-#[allow(unused_imports)]
 pub use ansi::{strip_ansi, truncate_display_width};
 pub use gutter::GUTTER_WIDTH;
 
@@ -60,7 +63,8 @@ pub(crate) enum Display {
     Live,
     /// Not a terminal: append-only, every line is written once with its gutter.
     Log,
-    /// No gutter: the child's bytes are passed through untouched.
+    /// No gutter: the child's bytes are passed through untouched. A ConPTY on a real
+    /// terminal uses `Live` with a gutter of zero width instead.
     Raw,
     /// Nothing is shown, only recorded.
     Hidden,
@@ -71,13 +75,15 @@ pub(crate) struct Sink {
     out: Box<dyn Write + Send>,
     pub display: Display,
     pub is_terminal: bool,
+    /// The terminal can answer queries: what it sends reaches the child.
+    pub answers: bool,
     /// Incomplete UTF-8 sequence held back from a Windows console.
     tail: Vec<u8>,
 }
 
 impl Sink {
     pub fn new(out: Box<dyn Write + Send>, display: Display, is_terminal: bool) -> Self {
-        Self { out, display, is_terminal, tail: Vec::new() }
+        Self { out, display, is_terminal, answers: is_terminal, tail: Vec::new() }
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -124,8 +130,19 @@ fn sink(opts: &RunOptions, stderr: bool) -> Sink {
 pub fn make_handler(opts: &RunOptions, mode: IoMode) -> Box<dyn OutputHandler> {
     match mode {
         IoMode::Pipe => Box::new(pipe::PipeTracker::new(opts, sink(opts, false), sink(opts, true))),
-        IoMode::Pty => Box::new(pty::PtyTracker::new(opts, sink(opts, false))),
+        IoMode::Pty => Box::new(pty::PtyTracker::new(opts, pty_sink(opts))),
     }
+}
+
+fn pty_sink(opts: &RunOptions) -> Sink {
+    let mut sink = sink(opts, false);
+    sink.answers &= !opts.null_stdin && std::io::stdin().is_terminal();
+    if cfg!(windows) && sink.is_terminal && sink.display == Display::Raw {
+        // ConPTY starts by clearing the screen and then paints relative to its top left
+        // corner. Mirroring it row by row keeps what the terminal already shows.
+        sink.display = Display::Live;
+    }
+    sink
 }
 
 /// Columns available to the child inside a PTY.

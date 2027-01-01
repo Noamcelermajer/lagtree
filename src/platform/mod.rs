@@ -5,6 +5,8 @@ use std::io::{self, IsTerminal};
 
 use crate::model::{RawRunOutcome, RunOptions};
 
+#[allow(dead_code)]
+mod cpu_history;
 mod interrupts;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

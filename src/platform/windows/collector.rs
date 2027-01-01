@@ -269,6 +269,7 @@ impl State {
             end_ms: now_ms,
             cpu_user_ms: 0.0,
             cpu_kernel_ms: 0.0,
+            cpu_samples: Vec::new(),
             peak_rss_bytes: 0,
             io_bytes: 0,
             exit_code: None,

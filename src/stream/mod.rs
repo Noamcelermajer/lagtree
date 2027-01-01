@@ -49,6 +49,13 @@ pub trait OutputHandler: Send {
         Vec::new()
     }
 
+    /// Nobody reads what lagtree writes for this stream any more, as in
+    /// `lagtree -- x | head`. The command should find out, as it would without lagtree.
+    #[allow(dead_code)]
+    fn reader_gone(&self, _stream: StreamKind) -> bool {
+        false
+    }
+
     /// The user's terminal was resized to `cols` x `rows`.
     fn resize(&mut self, _cols: u16, _rows: u16) {}
 

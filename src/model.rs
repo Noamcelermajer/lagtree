@@ -58,6 +58,11 @@ pub struct ProcessSpan {
     pub end_ms: f64,
     pub cpu_user_ms: f64,
     pub cpu_kernel_ms: f64,
+    /// How the CPU time grew during the run: `[ms since the run started, CPU ms used by
+    /// this process until then]`. Between the points, and from the start of the process
+    /// to the first one, it grew evenly. Empty if that describes the whole process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_samples: Vec<(f64, f64)>,
     pub peak_rss_bytes: u64,
     /// Bytes read plus written, see [`CaptureMethod::io_label`].
     pub io_bytes: u64,
@@ -122,8 +127,8 @@ pub struct StallEvent {
     /// In-place redraws during the window: a spinner or progress bar was active.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redraws: u32,
-    /// Estimated CPU time the whole tree used during the window. Per-process CPU time
-    /// is only known in total and is spread evenly over each process' lifetime.
+    /// CPU time the whole tree used during the window, from the samples in
+    /// [`ProcessSpan::cpu_samples`].
     pub cpu_ms: f64,
     /// The processes the command was waiting for, most relevant first. Parents that
     /// merely waited for a listed child are left out.
@@ -140,7 +145,7 @@ pub struct StallContributor {
     pub count: usize,
     /// Time of the window covered by at least one process of the group.
     pub overlap_ms: f64,
-    /// Estimated CPU time of the group during the window.
+    /// CPU time of the group during the window.
     pub cpu_ms: f64,
 }
 
@@ -186,6 +191,8 @@ pub struct Trace {
     /// Lines left out of `lines` because there were too many.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dropped_lines: u64,
+    /// Waits shorter than this are not in `stalls`.
+    pub stall_threshold_ms: f64,
     pub stalls: Vec<StallEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_run: Option<MultiRunStats>,

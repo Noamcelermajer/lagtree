@@ -149,6 +149,7 @@ fn build_trace(outcome: RawRunOutcome, opts: &RunOptions, cwd: String, started: 
         processes: outcome.processes,
         lines: outcome.lines,
         dropped_lines: outcome.dropped_lines,
+        stall_threshold_ms: opts.amber_ms,
         stalls,
         multi_run: None,
         warnings: outcome.warnings,

@@ -936,7 +936,11 @@ pub(super) fn hint_text(stall: &StallEvent, room: usize) -> String {
         StallHint::Mixed => vec![format!("about {busy} cores busy"), "mixed".into()],
     };
     if stall.redraws > 0 {
-        let redraws = format!("{} in-place redraws", stall.redraws);
+        let redraws = format!(
+            "{} in-place redraw{}",
+            stall.redraws,
+            if stall.redraws == 1 { "" } else { "s" }
+        );
         let longer: Vec<String> = forms.iter().map(|f| format!("{f}, {redraws}")).collect();
         forms = longer.into_iter().chain(forms).collect();
     }

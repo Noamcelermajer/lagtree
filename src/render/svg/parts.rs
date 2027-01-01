@@ -1,6 +1,8 @@
 //! Elements that both cards use.
 
 use super::canvas::{color, mono, sans, span, Anchor, Canvas, LEFT, PAD, RIGHT, WIDTH};
+use crate::render::paths::hide_paths;
+use crate::render::terminal;
 
 /// Durations come from files that may be damaged: never negative, `NaN` or too long to
 /// print (the limit is about 30 years).
@@ -28,11 +30,18 @@ pub(super) fn signed_number(number: &str) -> String {
 }
 
 pub(super) fn exit_text(code: i32, interrupted: bool) -> String {
+    let code = terminal::exit_text(code);
     if interrupted {
-        format!("interrupted, exit {code}")
+        format!("interrupted, {code}")
     } else {
-        format!("exit {code}")
+        code
     }
+}
+
+/// A line of output and its colour. `end` stands for one of the two ends of the run, which
+/// must not look like something that the command printed.
+pub(super) fn line_name(line: Option<&str>, end: &str, cwd: &str) -> (String, &'static str) {
+    line.map_or((end.into(), color::MUTED), |line| (hide_paths(line, cwd), color::TEXT))
 }
 
 /// `2027-01-01T14:25:30Z` as `2027-01-01 14:25 UTC`, anything else unchanged.

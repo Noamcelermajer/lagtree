@@ -5,10 +5,11 @@
 //! and the paths that are part of a trace are shortened.
 
 use super::format::{clean_text, duration, duration_change, percent_change};
+use super::paths::{hide_paths, public_command};
 use super::terminal::{self, Style};
 use super::ReportOptions;
 use crate::analyze::{self, Waterfall};
-use crate::diff::{Delta, StallDiff, TraceDiff};
+use crate::diff::{Delta, TraceDiff};
 use crate::model::{StallEvent, Trace};
 use crate::stream::truncate_display_width;
 
@@ -26,15 +27,14 @@ pub fn report(trace: &Trace, opts: &ReportOptions) -> String {
 }
 
 fn comment(trace: &Trace, waterfall: Waterfall, max_stalls: usize) -> String {
-    let paths = Paths::of(trace);
-    let mut blocks = vec![headline(trace, &paths), totals_line(trace)];
+    let mut blocks = vec![headline(trace), totals_line(trace)];
     blocks.extend(terminal::runs_text(trace));
 
     let stalls: Vec<StallEvent> = terminal::longest_stalls(trace, max_stalls)
         .into_iter()
-        .map(|s| paths.shorten_stall(s))
+        .map(|s| public_stall(s, &trace.cwd))
         .collect();
-    blocks.extend(waterfall_block(trace.wall_ms, waterfall, &stalls, &paths));
+    blocks.extend(waterfall_block(trace, waterfall, &stalls));
     if !stalls.is_empty() {
         blocks.push(format!("Longest waits for output:\n\n{}", stall_table(&stalls)));
     } else if trace.stalls.is_empty() {
@@ -72,8 +72,8 @@ fn join(blocks: Vec<String>) -> String {
 
 // Single run
 
-fn headline(trace: &Trace, paths: &Paths) -> String {
-    let command = code(&paths.shorten(&short_program(&trace.command_line())), COMMAND_WIDTH);
+fn headline(trace: &Trace) -> String {
+    let command = code(&public_command(&trace.command_line(), &trace.cwd), COMMAND_WIDTH);
     let wall = duration(trace.wall_ms);
     if trace.interrupted {
         format!("**{command} was interrupted after {wall}**")
@@ -92,37 +92,36 @@ fn totals_line(trace: &Trace) -> String {
 }
 
 fn waterfall_block(
-    wall_ms: f64,
+    trace: &Trace,
     mut waterfall: Waterfall,
     stalls: &[StallEvent],
-    paths: &Paths,
 ) -> Option<String> {
     if !terminal::worth_drawing(&waterfall) {
         return None;
     }
     for lane in &mut waterfall.lanes {
-        lane.name = paths.shorten(&lane.name);
-        lane.detail = lane.detail.as_ref().map(|d| paths.shorten(d));
+        lane.name = hide_paths(&lane.name, &trace.cwd);
+        lane.detail = lane.detail.as_ref().map(|d| hide_paths(d, &trace.cwd));
     }
     let style = Style::plain(BLOCK_WIDTH);
     let stalls: Vec<&StallEvent> = stalls.iter().collect();
-    let mut lines: Vec<String> = terminal::chart(wall_ms, &waterfall, &stalls, style)
-        .iter()
-        .map(|row| row.render(style))
-        .collect();
+    let chart = terminal::chart(trace.wall_ms, trace.cpus, &waterfall, &stalls, style);
+    let mut lines: Vec<String> = chart.iter().map(|row| row.render(style)).collect();
     lines.extend(terminal::hidden_text(&waterfall));
     Some(code_block(&lines.join("\n")))
 }
 
 fn stall_table(stalls: &[StallEvent]) -> String {
     let rows = stalls.iter().enumerate().map(|(i, s)| {
+        let previous = line_cell(s.previous_line.as_deref(), "start");
+        let next = line_cell(s.next_line.as_deref(), "exit");
         let style = Style::plain(usize::MAX);
         vec![
             (i + 1).to_string(),
             duration(s.duration_ms),
             culprit_cell(s, style),
-            terminal::hint_text(s, usize::MAX),
-            format!("{} → {}", line_cell(&s.after_line), line_cell(&s.before_line)),
+            terminal::hint_forms(s).into_iter().next().unwrap_or("–".into()),
+            format!("{previous} → {next}"),
         ]
     });
     table(&["#", "Wait", "Running", "Activity", "Between"], &[0, 1], rows)
@@ -135,12 +134,9 @@ fn culprit_cell(stall: &StallEvent, style: Style) -> String {
     cell(&terminal::culprits(&stall.active_processes, NAME_WIDTH, style), NAME_WIDTH)
 }
 
-fn line_cell(line: &str) -> String {
-    match line {
-        "(start)" => "start".into(),
-        "(exit)" => "exit".into(),
-        _ => cell(line, LINE_WIDTH),
-    }
+/// A line of output, or `end` for one of the two ends of the run.
+fn line_cell(line: Option<&str>, end: &str) -> String {
+    line.map_or(end.into(), |line| cell(line, LINE_WIDTH))
 }
 
 fn footer(trace: &Trace) -> String {
@@ -161,8 +157,11 @@ fn footer(trace: &Trace) -> String {
 
 fn diff_headline(diff: &TraceDiff) -> String {
     let wall = format!("{} → {}", duration(diff.wall_ms.before), duration(diff.wall_ms.after));
-    let verdict = terminal::wall_verdict(&diff.wall_ms);
-    let command = |command: &str| code(&hide_home(&short_program(command)), COMMAND_WIDTH);
+    let mut verdict = terminal::wall_verdict(&diff.wall_ms);
+    if let Some(doubt) = terminal::doubt(diff.confidence) {
+        verdict = format!("{verdict}, {doubt}");
+    }
+    let command = |command: &str| code(&public_command(command, ""), COMMAND_WIDTH);
     let after = command(&diff.after.command);
     if diff.same_command {
         format!("**{after}: {verdict}**, {wall}")
@@ -196,8 +195,8 @@ fn diff_totals(diff: &TraceDiff) -> String {
     if diff.before.exit_code != diff.after.exit_code {
         rows.push(vec![
             "Exit code".into(),
-            diff.before.exit_code.to_string(),
-            diff.after.exit_code.to_string(),
+            terminal::exit_code(diff.before.exit_code),
+            terminal::exit_code(diff.after.exit_code),
             String::new(),
         ]);
     }
@@ -210,9 +209,9 @@ fn diff_groups(diff: &TraceDiff, max: usize) -> Option<String> {
     let time = |count: usize, ms: f64| if count > 0 { duration(ms) } else { "–".into() };
     let rows = groups.iter().map(|g| {
         vec![
-            cell(&hide_home(&g.name), NAME_WIDTH) + &terminal::group_count(g, '×', "→"),
-            time(g.count.0, g.busy_ms.before),
-            time(g.count.1, g.busy_ms.after),
+            cell(&hide_paths(&g.name, ""), NAME_WIDTH) + &terminal::group_count(g, '×', "→"),
+            time(g.count.before, g.busy_ms.before),
+            time(g.count.after, g.busy_ms.after),
             format!("{} {}", duration_change(g.busy_ms.change()), terminal::group_word(g)),
         ]
     });
@@ -223,14 +222,17 @@ fn diff_groups(diff: &TraceDiff, max: usize) -> Option<String> {
 fn diff_stalls(diff: &TraceDiff, max: usize) -> Option<String> {
     let stalls = terminal::changed_stalls(diff, max);
     let time = |ms: Option<f64>| ms.map_or("–".into(), duration);
-    let change = |s: &StallDiff| s.after_ms.unwrap_or(0.0) - s.before_ms.unwrap_or(0.0);
     let rows = stalls.iter().map(|s| {
         vec![
-            line_cell(&hide_home(&s.waiting_for)),
-            s.culprit.as_ref().map_or(String::new(), |c| cell(&hide_home(c), NAME_WIDTH)),
-            time(s.before_ms),
-            time(s.after_ms),
-            format!("{} {}", duration_change(change(s)), terminal::stall_word(s)),
+            line_cell(s.waiting_for.as_deref().map(|l| hide_paths(l, "")).as_deref(), "exit"),
+            s.culprit.as_ref().map_or(String::new(), |c| cell(&hide_paths(c, ""), NAME_WIDTH)),
+            time(s.duration_ms.before),
+            time(s.duration_ms.after),
+            if s.incomplete {
+                terminal::stall_word(s).into()
+            } else {
+                format!("{} {}", duration_change(s.change_ms()), terminal::stall_word(s))
+            },
         ]
     });
     let heads = ["Wait for output", "Running", "Before", "After", "Change"];
@@ -308,119 +310,16 @@ fn sentence(text: &str) -> String {
     format!("{}.", sentence_case(text))
 }
 
-// Paths
-
-/// The absolute paths a trace contains, and what to show instead.
-struct Paths(Vec<(String, String)>);
-
-impl Paths {
-    fn of(trace: &Trace) -> Self {
-        let mut paths: Vec<(String, String)> = Vec::new();
-        let mut add = |path: &str, short: &str| {
-            let path = path.trim_end_matches(['/', '\\']);
-            // Programs on Windows print both kinds of separators.
-            for path in [path.to_string(), path.replace('\\', "/")] {
-                if is_absolute(&path) && !paths.iter().any(|(p, _)| *p == path) {
-                    paths.push((path, short.to_string()));
-                }
-            }
-        };
-        for p in &trace.processes {
-            add(&p.exe_path, file_name(&p.exe_path));
-        }
-        add(&trace.cwd, ".");
-        // Longer ones first, they may contain the shorter ones.
-        paths.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
-        Self(paths)
+/// The same wait without absolute paths.
+fn public_stall(stall: &StallEvent, cwd: &str) -> StallEvent {
+    let mut stall = stall.clone();
+    let active = stall.active_processes.iter_mut();
+    let names = active.flat_map(|p| [Some(&mut p.name), p.detail.as_mut()]);
+    let lines = [stall.previous_line.as_mut(), stall.next_line.as_mut()];
+    for text in names.chain(lines).flatten() {
+        *text = hide_paths(text, cwd);
     }
-
-    fn shorten(&self, text: &str) -> String {
-        let shorter = self.0.iter().fold(text.to_string(), |t, (p, s)| replace_path(&t, p, s));
-        hide_home(&shorter)
-    }
-
-    fn shorten_stall(&self, stall: &StallEvent) -> StallEvent {
-        let mut stall = stall.clone();
-        stall.after_line = self.shorten(&stall.after_line);
-        stall.before_line = self.shorten(&stall.before_line);
-        for p in &mut stall.active_processes {
-            p.name = self.shorten(&p.name);
-            p.detail = p.detail.as_ref().map(|d| self.shorten(d));
-        }
-        stall
-    }
-}
-
-/// True for paths with at least one component below the root.
-fn is_absolute(path: &str) -> bool {
-    let mut chars = path.chars();
-    match (chars.next(), chars.next(), chars.next(), chars.next()) {
-        (Some('/' | '\\'), Some(_), _, _) => true,
-        (Some(drive), Some(':'), Some('/' | '\\'), Some(_)) => drive.is_ascii_alphabetic(),
-        _ => false,
-    }
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// Replace whole occurrences of `path`, but not `/work/app` in `/work/app2`.
-fn replace_path(text: &str, path: &str, short: &str) -> String {
-    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(path) {
-        let (head, tail) = rest.split_at(at);
-        let tail = &tail[path.len()..];
-        out.push_str(head);
-        let inside = out.ends_with(in_name) || tail.starts_with(in_name);
-        out.push_str(if inside { path } else { short });
-        rest = tail;
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Replace home directories by `~`, they contain the name of a person.
-fn hide_home(text: &str) -> String {
-    const PARENTS: [&str; 4] = ["/home/", "/Users/", "\\Users\\", "\\\\Users\\\\"];
-    let mut text = text.to_string();
-    for parent in PARENTS {
-        let mut from = 0;
-        while let Some(at) = text[from..].find(parent).map(|i| i + from) {
-            let name = at + parent.len();
-            let is_end = |c: char| matches!(c, '/' | '\\' | '"' | '\'' | ':' | ')' | ' ');
-            let end = text[name..].find(is_end).map_or(text.len(), |i| i + name);
-            if end == name {
-                from = name;
-                continue;
-            }
-            let bytes = text.as_bytes();
-            let has_drive = at >= 2 && bytes[at - 1] == b':' && bytes[at - 2].is_ascii_alphabetic();
-            let start = if has_drive { at - 2 } else { at };
-            text.replace_range(start..end, "~");
-            from = start + 1;
-        }
-    }
-    text
-}
-
-/// The command without the directory of an absolute program path.
-fn short_program(command: &str) -> String {
-    let (program, rest) = match command.strip_prefix('"').and_then(|c| c.split_once('"')) {
-        Some(parts) => parts,
-        None => command.split_at(command.find(' ').unwrap_or(command.len())),
-    };
-    if !is_absolute(program) {
-        return command.to_string();
-    }
-    let name = file_name(program);
-    if name.contains(' ') {
-        format!("\"{name}\"{rest}")
-    } else {
-        format!("{name}{rest}")
-    }
+    stall
 }
 
 #[cfg(test)]
@@ -581,9 +480,10 @@ mod tests {
             vec![r"C:\Program Files\nodejs\node.exe".into(), r"C:\Users\jane\x.js".into()];
         trace.processes[1].exe_path = r"D:\tools\git\bin\git.exe".into();
         trace.warnings = vec![r"C:\Users\jane\log could not be read".into()];
-        trace.stalls[0].after_line = r"Compiling app (C:\Users\jane\work\app)".into();
-        trace.stalls[0].before_line = r"from C:/Users/jane/work/app/src and /home/jane/lib".into();
-        trace.stalls[1].after_line = r"running D:\tools\git\bin\git.exe fetch".into();
+        trace.stalls[0].previous_line = Some(r"Compiling app (C:\Users\jane\work\app)".into());
+        trace.stalls[0].next_line =
+            Some(r"from C:/Users/jane/work/app/src and /home/jane/lib".into());
+        trace.stalls[1].previous_line = Some(r"running D:\tools\git\bin\git.exe fetch".into());
         let mut waterfall = build_waterfall();
         waterfall.lanes[2].detail = Some("C:/Users/jane/work/app/lib.rs".into());
         let text = comment(&trace, waterfall, 5);
@@ -591,32 +491,33 @@ mod tests {
             assert!(!text.contains(private), "{private:?} in\n{text}");
         }
         for short in [
-            r"**`node.exe ~\x.js` finished",
-            "`Compiling app (.)`",
-            "`from ./src and ~/lib`",
-            "`running git.exe fetch`",
-            "· ./lib.rs",
+            "**`node.exe …/x.js` finished",
+            "`Compiling app (…/app)`",
+            "`from src and …/lib`",
+            "`running …/git.exe fetch`",
+            "· lib.rs",
             "1 capture warning ",
         ] {
             assert!(text.contains(short), "{short:?} is missing in\n{text}");
         }
     }
 
+    /// Work that grows with the square of the trace would take minutes here.
     #[test]
-    fn only_whole_paths_are_replaced() {
-        assert_eq!(
-            replace_path("/work/app /work/app2 /work/app/x", "/work/app", "."),
-            ". /work/app2 ./x"
-        );
-        assert_eq!(replace_path("my/work/app", "/work/app", "."), "my/work/app");
-        assert_eq!(hide_home("/home/"), "/home/");
-        assert_eq!(hide_home(r"C:\Users\"), r"C:\Users\");
-        assert_eq!(hide_home(r#""C:\\Users\\me\\a" /Users/me: no"#), r#""~\\a" ~: no"#);
-        assert_eq!(hide_home("שלום/home/me/日本"), "שלום~/日本");
-        assert!(!is_absolute("/") && !is_absolute(r"C:\") && !is_absolute("a/b"));
-        assert_eq!(short_program("./build.sh /x"), "./build.sh /x");
-        assert_eq!(short_program("/usr/bin/make all"), "make all");
-        assert_eq!(short_program(r#""C:\my tools\my make.exe" all"#), "\"my make.exe\" all");
+    fn crafted_traces_take_no_time() {
+        let mut trace = build_trace();
+        trace.command.push("/home/a ".repeat(500_000));
+        let process = trace.processes[1].clone();
+        trace.processes.extend((0..50_000).map(|i| crate::model::ProcessSpan {
+            id: 100 + i,
+            exe_path: format!("/opt/{i}/git"),
+            ..process.clone()
+        }));
+        trace.stalls[0].next_line = Some("/home/a ".repeat(25));
+        let started = std::time::Instant::now();
+        let text = report(&trace, &ReportOptions::default());
+        assert!(!text.contains("home"), "{text}");
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 
     #[test]
@@ -638,6 +539,15 @@ mod tests {
             assert!(text.contains(row), "{row:?} is missing in\n{text}");
         }
         assert!(!text.contains("Warning") && !text.contains("Exit code"), "{text}");
+
+        diff.confidence = crate::diff::Confidence::FewRuns;
+        diff.stalls[1].incomplete = true;
+        let text = diff_report(&diff, &ReportOptions::default());
+        assert!(
+            text.starts_with("**`cargo build`: 4.40s faster (-36.7%), may be chance**"),
+            "{text}"
+        );
+        assert!(text.contains("| exit |  | – | 900ms | unknown |"), "{text}");
         check_tables(&text);
 
         diff.same_command = false;

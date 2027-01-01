@@ -1,5 +1,6 @@
 //! Sample traces for unit tests.
 
+use crate::analyze::CpuPiece;
 use crate::model::*;
 
 /// A process with plausible counters. `parent` is the `id` of another span.
@@ -24,8 +25,23 @@ pub fn span(id: u64, parent: Option<u64>, name: &str, start_ms: f64, end_ms: f64
     }
 }
 
+/// The same process, but it only waits: next to no CPU time.
+pub fn idle(span: ProcessSpan) -> ProcessSpan {
+    ProcessSpan { cpu_user_ms: 1.0, cpu_kernel_ms: 0.0, ..span }
+}
+
 pub fn line(ts_ms: f64, delta_ms: f64, text: &str) -> TimedLine {
     TimedLine { ts_ms, delta_ms, stream: StreamKind::Stdout, text: text.to_string(), redraws: 0 }
+}
+
+/// [`crate::analyze::Lane::cpu_pieces`] of processes that used `share` of a core all the time.
+pub fn even_cpu(intervals: &[(f64, f64)], share: f64) -> Vec<CpuPiece> {
+    let piece = |&(start_ms, end_ms): &(f64, f64)| CpuPiece {
+        start_ms,
+        end_ms,
+        cpu_ms: (end_ms - start_ms) * share,
+    };
+    intervals.iter().map(piece).collect()
 }
 
 /// A cargo-like build: root, one worker tool started 16 times in parallel, a linker,
@@ -64,8 +80,8 @@ pub fn build_trace() -> Trace {
                 start_ms: start,
                 end_ms: end,
                 duration_ms: end - start,
-                after_line: after.into(),
-                before_line: before.into(),
+                previous_line: Some(after.into()),
+                next_line: Some(before.into()),
                 redraws: 0,
                 cpu_ms: cpu,
                 active_processes: vec![StallContributor {
@@ -152,7 +168,7 @@ pub fn faster_build_trace() -> Trace {
     t.stalls[0].start_ms = 5_890.0;
     t.stalls[0].end_ms = 7_580.0;
     t.stalls[0].duration_ms = 1_690.0;
-    t.stalls[0].before_line = "Finished `dev` profile in 7.58s".into();
+    t.stalls[0].next_line = Some("Finished `dev` profile in 7.58s".into());
     t
 }
 
@@ -182,6 +198,18 @@ impl Rng {
     }
 }
 
+/// Up to five points between the start and the end of `p`, both values ascending.
+fn random_samples(rng: &mut Rng, p: &ProcessSpan) -> Vec<(f64, f64)> {
+    let mut point = (0.0, 0.0);
+    (0..rng.below(6))
+        .map(|_| {
+            point.0 += (1.0 - point.0) * rng.unit();
+            point.1 += (1.0 - point.1) * rng.unit();
+            (p.start_ms + point.0 * p.duration_ms(), point.1 * p.cpu_total_ms())
+        })
+        .collect()
+}
+
 /// A random trace. With `broken`, it also contains what only a damaged or hand-edited
 /// file can contain: duplicate ids, cycles, unknown parents and values out of range.
 pub fn random_trace(seed: u64, broken: bool) -> Trace {
@@ -198,8 +226,9 @@ pub fn random_trace(seed: u64, broken: bool) -> Trace {
         let mut p = span(i + 1, parent, NAMES[rng.below(NAMES.len())], start, end);
         p.cpu_user_ms *= rng.unit() * 2.0;
         p.exited = rng.below(10) > 0;
+        p.cpu_samples = random_samples(&mut rng, &p);
         if broken {
-            match rng.below(12) {
+            match rng.below(14) {
                 0 => p.id = rng.below(count) as u64,
                 1 => p.parent_id = Some(rng.below(count + 5) as u64),
                 2 => p.parent_id = None,
@@ -208,6 +237,8 @@ pub fn random_trace(seed: u64, broken: bool) -> Trace {
                 5 => std::mem::swap(&mut p.start_ms, &mut p.end_ms),
                 6 => p.cpu_user_ms = f64::NAN,
                 7 => p.start_ms = -500.0,
+                8 => p.cpu_samples.reverse(),
+                9 => p.cpu_samples.push((f64::NAN, f64::INFINITY)),
                 _ => {}
             }
         }

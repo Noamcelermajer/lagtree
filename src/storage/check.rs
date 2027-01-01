@@ -17,6 +17,10 @@ const MAX_PROCESSES: usize = 1_000_000;
 const MAX_LINES: usize = 1_000_000;
 const MAX_STALLS: usize = 10_000;
 const MAX_SAMPLES: usize = 10_000;
+/// Of all processes together.
+const MAX_CPU_SAMPLES: usize = 5_000_000;
+/// Per stall. We write a handful, and reports spend time on each of them.
+const MAX_ACTIVE: usize = 20;
 /// More than any disk holds, and far enough from the limit of `u64` to add a few up.
 const MAX_BYTES: u64 = 1 << 60;
 /// Deeper nesting is cut, so that recursive code cannot exhaust the stack.
@@ -88,6 +92,7 @@ fn check(t: &mut Trace) -> Result<(), String> {
     if t.processes.len() > MAX_PROCESSES
         || t.lines.len() > MAX_LINES
         || t.stalls.len() > MAX_STALLS
+        || t.processes.iter().map(|p| p.cpu_samples.len()).sum::<usize>() > MAX_CPU_SAMPLES
         || t.multi_run.as_ref().is_some_and(|m| m.wall_ms_samples.len() > MAX_SAMPLES)
     {
         return invalid("implausibly many entries");
@@ -102,6 +107,7 @@ fn check(t: &mut Trace) -> Result<(), String> {
     t.cpus = t.cpus.max(1);
     clamp_ms(&mut t.wall_ms);
     clamp_ms(&mut t.total_cpu_ms);
+    clamp_ms(&mut t.stall_threshold_ms);
     t.peak_rss_bytes = t.peak_rss_bytes.min(MAX_BYTES);
     t.total_io_bytes = t.total_io_bytes.min(MAX_BYTES);
 
@@ -148,6 +154,15 @@ fn check_process(p: &mut ProcessSpan, wall_ms: f64) {
     p.start_ms = p.start_ms.min(wall_ms);
     p.end_ms = p.end_ms.clamp(p.start_ms, wall_ms);
     p.peak_rss_bytes = p.peak_rss_bytes.min(MAX_BYTES);
+    // Time goes forward and CPU time never shrinks. False for NaN as well.
+    let mut last = (0.0, 0.0);
+    p.cpu_samples.retain(|&(ms, cpu)| {
+        let ascends = ms > last.0 && ms <= MAX_MS && cpu >= last.1 && cpu <= MAX_MS;
+        if ascends {
+            last = (ms, cpu);
+        }
+        ascends
+    });
 }
 
 /// Remove links to unknown parents, cycles, and excessive nesting. Returns false if ids
@@ -195,8 +210,10 @@ fn check_stall(stall: &mut StallEvent) {
         clamp_ms(ms);
     }
     stall.end_ms = stall.end_ms.max(stall.start_ms);
-    clean(&mut stall.after_line, MAX_TEXT);
-    clean(&mut stall.before_line, MAX_TEXT);
+    for line in [&mut stall.previous_line, &mut stall.next_line].into_iter().flatten() {
+        clean(line, MAX_TEXT);
+    }
+    stall.active_processes.truncate(MAX_ACTIVE);
     for c in &mut stall.active_processes {
         clamp_ms(&mut c.overlap_ms);
         clamp_ms(&mut c.cpu_ms);
@@ -316,6 +333,7 @@ pub mod tests {
         trace.peak_rss_bytes = u64::MAX;
         trace.lines[0].ts_ms = -1.0;
         trace.stalls[0].end_ms = 0.0;
+        trace.stall_threshold_ms = -1.0;
         let t = reload(&trace);
         assert_eq!(t.cpus, 1);
         assert_eq!((t.processes[1].start_ms, t.processes[1].end_ms), (0.0, t.wall_ms));
@@ -323,11 +341,52 @@ pub mod tests {
         assert_eq!(t.processes[3].cpu_user_ms, 0.0);
         assert_eq!(t.peak_rss_bytes, MAX_BYTES);
         assert_eq!(t.lines[0].ts_ms, 0.0);
+        assert_eq!(t.stall_threshold_ms, 0.0);
         assert!(t.stalls[0].end_ms >= t.stalls[0].start_ms);
     }
 
     #[test]
+    fn cpu_samples_ascend() {
+        let mut trace = build_trace();
+        let good = vec![(10.0, 5.0), (20.0, 5.0), (30.0, 25.0)];
+        trace.processes[0].cpu_samples = good.clone();
+        trace.processes[1].cpu_samples = vec![
+            (-5.0, 1.0),
+            (10.0, 5.0),
+            (10.0, 6.0),
+            (5.0, 7.0),
+            (15.0, -1.0),
+            (16.0, 1e300),
+            (1e300, 8.0),
+            (20.0, 5.0),
+            (30.0, 25.0),
+        ];
+        let t = reload(&trace);
+        assert_eq!(t.processes[0].cpu_samples, good);
+        assert_eq!(t.processes[1].cpu_samples, good);
+
+        // JSON has no NaN, but the check must not depend on that.
+        trace.processes[0].cpu_samples.insert(1, (f64::NAN, 5.0));
+        trace.processes[0].cpu_samples.insert(1, (15.0, f64::NAN));
+        check(&mut trace).unwrap();
+        assert_eq!(trace.processes[0].cpu_samples, good);
+    }
+
+    #[test]
+    fn the_processes_of_a_stall_are_limited() {
+        let mut trace = build_trace();
+        let one = trace.stalls[0].active_processes[0].clone();
+        trace.stalls[0].active_processes = vec![one; 5_000];
+        assert_eq!(reload(&trace).stalls[0].active_processes.len(), MAX_ACTIVE);
+    }
+
+    #[test]
     fn implausible_traces_are_rejected() {
+        let mut samples = build_trace();
+        for p in &mut samples.processes[..2] {
+            p.cpu_samples = vec![(0.0, 0.0); MAX_CPU_SAMPLES / 2 + 1];
+        }
+        assert!(check(&mut samples).unwrap_err().contains("many entries"));
         let mut bytes = build_trace();
         bytes.processes[0].io_bytes = u64::MAX;
         assert!(error(&json(&bytes)).contains("byte counts"));

@@ -2,6 +2,7 @@
 
 pub mod format;
 pub mod markdown;
+mod paths;
 pub mod svg;
 pub mod terminal;
 

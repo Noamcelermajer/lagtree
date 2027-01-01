@@ -1,12 +1,16 @@
-//! Keeps absolute paths out of cards, which are made to be published.
+//! Keeps absolute paths out of reports that are made to be published.
 //!
 //! Output lines often name the working directory (`Compiling app (/home/ann/app)`), and
 //! with it the user's name and folder layout. Only the last component is kept.
 
+use super::format::MAX_TEXT_CHARS;
+
 /// Shorten every absolute path in `text`. Paths below `cwd` become relative to it.
 /// When in doubt about where a path ends, this hides too much rather than too little.
 pub(super) fn hide_paths(text: &str, cwd: &str) -> String {
-    let text = relative_to(text, cwd);
+    // No report shows more of it, and crafted text would take long.
+    let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
+    let text = relative_to(&text, cwd);
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -21,6 +25,30 @@ pub(super) fn hide_paths(text: &str, cwd: &str) -> String {
         }
     }
     out
+}
+
+/// A command line without absolute paths. Only the name is left of the program.
+pub(super) fn public_command(command: &str, cwd: &str) -> String {
+    let (program, rest) = match command.strip_prefix('"').and_then(|c| c.split_once('"')) {
+        Some(parts) => parts,
+        None => command.split_at(command.find(' ').unwrap_or(command.len())),
+    };
+    if !is_absolute(program) {
+        return hide_paths(command, cwd);
+    }
+    let name = program.rsplit(is_separator).next().unwrap_or(program);
+    let quote = if name.contains(' ') { "\"" } else { "" };
+    format!("{quote}{name}{quote}{}", hide_paths(rest, cwd))
+}
+
+/// True for paths with at least one component below the root.
+fn is_absolute(path: &str) -> bool {
+    let mut chars = path.chars();
+    match (chars.next(), chars.next(), chars.next(), chars.next()) {
+        (Some('/' | '\\'), Some(_), _, _) => true,
+        (Some(drive), Some(':'), Some('/' | '\\'), Some(_)) => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
 }
 
 fn is_separator(c: char) -> bool {
@@ -204,6 +232,31 @@ mod tests {
                 ("D:/src/app/[slug]/page.tsx", "…/page.tsx"),
             ],
         );
+    }
+
+    #[test]
+    fn commands_keep_the_name_of_the_program() {
+        for (command, want) in [
+            ("./build.sh /x", "./build.sh /x"),
+            ("/usr/bin/make all", "make all"),
+            ("/work/app/run.sh --out=/work/app/dist", "run.sh --out=dist"),
+            (r#""C:\my tools\my make.exe" all"#, r#""my make.exe" all"#),
+            (r#""C:\Program Files\node.exe" C:\Users\ann\x.js"#, "node.exe …/x.js"),
+            (
+                "cargo build --manifest-path /home/ann/Cargo.toml",
+                "cargo build --manifest-path …/Cargo.toml",
+            ),
+            ("", ""),
+        ] {
+            assert_eq!(public_command(command, "/work/app"), want);
+        }
+        assert!(!is_absolute("/") && !is_absolute(r"C:\") && !is_absolute("a/b"));
+    }
+
+    #[test]
+    fn long_text_is_cut() {
+        let text = "/home/ann ".repeat(MAX_TEXT_CHARS);
+        assert!(hide_paths(&text, "/work").chars().count() <= MAX_TEXT_CHARS);
     }
 
     #[test]

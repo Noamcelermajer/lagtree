@@ -8,7 +8,6 @@
 mod canvas;
 mod diff;
 mod parts;
-mod paths;
 mod report;
 
 use super::ReportOptions;

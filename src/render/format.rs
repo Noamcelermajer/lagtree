@@ -6,7 +6,7 @@ use crate::stream::strip_ansi;
 const UNKNOWN: &str = "?";
 
 /// Longer texts are cut before layout. No report shows more than one line of them.
-const MAX_TEXT_CHARS: usize = 4096;
+pub(super) const MAX_TEXT_CHARS: usize = 4096;
 
 /// `850ms`, `4.21s`, `2m 05s`, `1h 02m`.
 pub fn duration(ms: f64) -> String {

@@ -26,6 +26,8 @@ pub(super) mod color {
     pub const MUTED: &str = "#9198a1";
 
     pub const BUSY: &str = "#388bfd";
+    /// Behind [`BUSY`]: a process that ran without using CPU time.
+    pub const TRACK: &str = "#59626c";
     pub const IDLE: &str = "#6e7681";
     pub const WAIT: &str = "#d29922";
 

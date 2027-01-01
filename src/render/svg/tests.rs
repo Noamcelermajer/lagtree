@@ -5,12 +5,15 @@ use std::collections::HashSet;
 use super::canvas::{color, mono, sans, WIDTH};
 use super::*;
 use crate::analyze::{Lane, Waterfall};
-use crate::diff::{Confidence, Delta, GroupDiff, Side, StallDiff};
+use crate::diff::{
+    BeforeAfter, Confidence, Delta, GroupDiff, Side, StallDiff, DIFF_SCHEMA_VERSION,
+};
 use crate::model::{
-    CaptureMethod, MultiRunStats, ProcessSpan, StallContributor, StallEvent, StreamKind, TimedLine,
+    CaptureMethod, IoMode, MultiRunStats, ProcessSpan, StallContributor, StallEvent, StreamKind,
+    TimedLine,
 };
 use crate::render::format;
-use crate::testdata::{build_trace, line, span};
+use crate::testdata::{build_trace, even_cpu, line, span};
 
 /// Text that is hard to display or to embed.
 const NASTY: [&str; 12] = [
@@ -49,6 +52,8 @@ fn lane(name: &str, depth: usize, intervals: &[(f64, f64)]) -> Lane {
         peak_rss_bytes: 1 << 20,
         io_bytes: 1 << 20,
         intervals: intervals.to_vec(),
+        most_at_once: intervals.len(),
+        cpu_pieces: even_cpu(intervals, 1.0),
         still_running: false,
     }
 }
@@ -94,8 +99,8 @@ fn nasty_trace(text: &str) -> Trace {
     let other = t.stalls[1].active_processes[0].clone();
     t.stalls[0].active_processes.push(other);
     for s in &mut t.stalls {
-        s.after_line = text.repeat(5);
-        s.before_line = text.into();
+        s.previous_line = Some(text.repeat(5));
+        s.next_line = Some(text.into());
         for p in &mut s.active_processes {
             p.name = text.into();
             p.detail = Some(text.into());
@@ -143,22 +148,28 @@ fn sample_diff() -> TraceDiff {
         exit_code: 0,
         runs: 1,
         wall_range_ms: None,
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        cpus: 16,
+        io_mode: IoMode::Pty,
+        capture_method: CaptureMethod::LinuxProcfsPoll,
     };
-    let group = |name: &str, count, before, after| GroupDiff {
+    let group = |name: &str, (b, a), before, after| GroupDiff {
         name: name.into(),
-        count,
+        count: BeforeAfter::new(b, a),
         busy_ms: Delta::new(before, after),
         cpu_ms: Delta::new(before, after),
         peak_rss_bytes: Delta::new(1e6, 1e6),
         io_bytes: Delta::new(1e6, 1e6),
     };
-    let stall = |line: &str, before_ms, after_ms| StallDiff {
-        waiting_for: line.into(),
-        before_ms,
-        after_ms,
+    let stall = |line: &str, before, after| StallDiff {
+        waiting_for: Some(line.into()),
+        duration_ms: BeforeAfter::new(before, after),
+        incomplete: false,
         culprit: Some("rustc".into()),
     };
     TraceDiff {
+        schema_version: DIFF_SCHEMA_VERSION,
         before: side("20270101-120000-aaaa"),
         after: side("20270101-121500-bbbb"),
         same_command: true,
@@ -167,12 +178,13 @@ fn sample_diff() -> TraceDiff {
         cpu_ms: Delta::new(30_000.0, 31_000.0),
         peak_rss_bytes: Delta::new(8e8, 8e8),
         io_bytes: Delta::new(6e7, 5e7),
-        processes: (20, 19),
+        processes: BeforeAfter::new(20, 19),
         groups: vec![
             group("cargo", (1, 1), 12_000.0, 7_600.0),
             group("git fetch", (1, 0), 2_480.0, 0.0),
             group("esbuild", (0, 3), 0.0, 900.0),
-            group("rustc", (17, 16), 9_200.0, 9_210.0),
+            group("rustc", (17, 16), 9_200.0, 9_400.0),
+            group("ld", (1, 1), 950.0, 1_000.0),
             group("cc", (4, 4), 500.0, 500.0),
         ],
         stalls: vec![
@@ -197,16 +209,16 @@ fn nasty_diff(text: &str, value: f64) -> TraceDiff {
     d.cpu_ms = Delta::new(1.0, value);
     d.peak_rss_bytes = Delta::new(value, value);
     d.io_bytes = Delta::new(u64::MAX as f64, value);
-    d.processes = (usize::MAX, 1);
+    d.processes = BeforeAfter::new(usize::MAX, 1);
     for g in &mut d.groups {
         g.name = text.into();
-        g.count = (usize::MAX, 7);
+        g.count = BeforeAfter::new(usize::MAX, 7);
         g.busy_ms.after = value;
     }
     for s in &mut d.stalls {
-        s.waiting_for = text.into();
+        s.waiting_for = Some(text.into());
         s.culprit = Some(text.into());
-        s.after_ms = Some(value);
+        s.duration_ms.after = Some(value);
     }
     d
 }
@@ -518,8 +530,8 @@ fn many_lanes_and_deep_trees() {
             start_ms: i as f64 * 3.0,
             end_ms: i as f64 * 3.0 + 2.0,
             duration_ms: 2.0,
-            after_line: "a".into(),
-            before_line: "b".into(),
+            previous_line: None,
+            next_line: Some("b".into()),
             redraws: 3,
             cpu_ms: 1.0,
             active_processes: vec![StallContributor {
@@ -556,19 +568,24 @@ fn folded_lanes_stay_small() {
 fn cards_do_not_reveal_paths() {
     let mut t = build_trace();
     t.cwd = r"C:\Users\Zelda Fitz\secret project".into();
+    t.command = vec![r"C:\Users\Zelda Fitz\tools\cc.exe".into(), r"/home/zelda/x.c".into()];
     for p in &mut t.processes {
         p.exe_path = r"C:\Users\Zelda Fitz\tools\cc.exe".into();
         p.command_line = Some(r"C:\Users\Zelda Fitz\tools\cc.exe -c x.c".into());
     }
     t.warnings.push(r"cannot read C:\Users\Zelda Fitz\x".into());
-    t.stalls[0].after_line = r"Compiling app (C:\Users\Zelda Fitz\secret project)".into();
-    t.stalls[1].before_line = "wrote C:/Users/Zelda Fitz/secret project/out/app.js".into();
+    t.stalls[0].previous_line = Some(r"Compiling app (C:\Users\Zelda Fitz\secret project)".into());
+    t.stalls[1].next_line = Some("wrote C:/Users/Zelda Fitz/secret project/out/app.js".into());
     let mut d = sample_diff();
-    d.stalls[0].waiting_for = "wrote /home/zelda/out/app.js".into();
+    d.stalls[0].waiting_for = Some("wrote /home/zelda/out/app.js".into());
+    d.before.command = "/home/zelda/tools/cc /home/zelda/x.c".into();
+    d.after.command = d.before.command.clone();
+    let commands_differ = TraceDiff { same_command: false, ..d.clone() };
     for svg in [
         draw(&t, &options(0, 5)),
         report(&t, &ReportOptions::default()),
         diff_report(&d, &ReportOptions::default()),
+        diff_report(&commands_differ, &ReportOptions::default()),
     ] {
         let text = all_text(&check(&svg)).to_lowercase();
         for secret in ["zelda", "fitz", "users", "tools"] {
@@ -621,9 +638,52 @@ fn diff_card_says_what_changed() {
     for expected in [" faster", " gone", " new", "unchanged", "one run each", "×17 → ×16"] {
         assert!(text.contains(expected), "{expected:?} is missing in {text}");
     }
-    // Groups without a change are left out.
-    assert!(!text.contains("|cc|"));
-    assert!(!text.contains("may not be comparable"));
+    // Groups that did not change, or by less than a percent of the run, are left out.
+    assert!(!text.contains("|cc|") && !text.contains("|ld|"));
+    assert!(!text.contains("Warning"));
+}
+
+#[test]
+fn diff_card_warns_about_unlike_runs() {
+    let mut d = sample_diff();
+    d.after.io_mode = IoMode::Pipe;
+    d.after.os = "windows".into();
+    d.after.capture_method = CaptureMethod::Win32JobIocp;
+    let text = all_text(&check(&diff_report(&d, &ReportOptions::default())));
+    assert!(text.contains("Warning: one run used a terminal"), "{text}");
+    assert!(text.contains("add --pty or --pipe to both"), "{text}");
+    assert!(text.contains("different systems, linux x86_64 and windows x86_64"), "{text}");
+}
+
+#[test]
+fn waits_are_only_gone_if_that_is_known() {
+    let mut d = sample_diff();
+    let word = |d: &TraceDiff| {
+        let elements = check(&diff_report(d, &options(0, 5)));
+        let after = elements.iter().rposition(|e| e.text == "2.54s").expect("the wait");
+        elements[after + 1..].iter().map(|e| e.text.clone()).filter(|t| !t.is_empty()).nth(1)
+    };
+    assert_eq!(word(&d).as_deref(), Some("−2.54s gone"));
+    d.stalls[1].incomplete = true;
+    assert_eq!(word(&d).as_deref(), Some("unknown"));
+    // Almost no wait is left, but the line is still there.
+    d.stalls[1] = StallDiff {
+        duration_ms: BeforeAfter::new(Some(2_540.0), Some(0.0)),
+        incomplete: false,
+        ..d.stalls[1].clone()
+    };
+    assert_eq!(word(&d).as_deref(), Some("−2.54s"));
+}
+
+#[test]
+fn the_ends_of_a_run_do_not_look_like_output() {
+    let mut t = build_trace();
+    t.stalls[0].previous_line = None;
+    t.stalls[0].next_line = Some("the exit".into());
+    let elements = check(&draw(&t, &options(0, 5)));
+    let fill = |text: &str| elements.iter().find(|e| e.text == text).and_then(|e| e.attr("fill"));
+    assert_eq!(fill("the start"), Some(color::MUTED));
+    assert_eq!(fill("the exit"), Some(color::TEXT));
 }
 
 /// The colour of the large percentage.
@@ -649,8 +709,17 @@ fn diff_headline_is_only_coloured_if_it_means_something() {
     assert_eq!(headline_color(&d), color::MUTED);
     let text = all_text(&check(&diff_report(&d, &ReportOptions::default())));
     assert!(text.contains("faster, within noise"));
+    d.confidence = Confidence::FewRuns;
+    assert_eq!(headline_color(&d), color::MUTED);
+    let svg = diff_report(&d, &ReportOptions::default());
+    assert!(svg.contains("1.00s faster, may be chance"));
+    for claim in [color::GOOD, color::BAD] {
+        let claims = check(&svg).iter().filter(|e| e.attr("fill") == Some(claim)).count();
+        // Memory and I/O have nothing to do with the spread of the run times.
+        assert!(claims <= 1, "{claims} elements in {claim}");
+    }
     assert!(text.contains("median wall time of 5 runs each"));
-    assert!(text.contains("Times may not be comparable: after exited with 2."));
+    assert!(text.contains("Warning: the exit code changed from 0 to 2"));
 }
 
 #[test]
@@ -676,7 +745,7 @@ fn text_has_enough_contrast() {
     }
     assert!(contrast(color::CARD, color::WAIT) >= 4.5);
     // Bars and other marks.
-    for mark in [color::BUSY, color::IDLE] {
+    for mark in [color::BUSY, color::TRACK, color::IDLE] {
         assert!(contrast(mark, color::CARD) >= 3.0, "{mark}");
     }
 }

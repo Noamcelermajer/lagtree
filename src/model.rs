@@ -1,4 +1,8 @@
 //! Data model. [`Trace`] is what gets saved, exported as JSON and read back.
+//!
+//! In all JSON that lagtree writes, every field is always present, and `null` means that
+//! there is no such value. Fields that end in `_ms` are milliseconds, and those of the kind
+//! `start_ms` count from the start of the command.
 
 use serde::{Deserialize, Serialize};
 
@@ -52,21 +56,19 @@ pub struct ProcessSpan {
     /// File name of the executable, e.g. `rustc.exe`.
     pub name: String,
     pub exe_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_line: Option<String>,
     pub start_ms: f64,
     pub end_ms: f64,
     pub cpu_user_ms: f64,
     pub cpu_kernel_ms: f64,
     /// How the CPU time grew during the run: `[ms since the run started, CPU ms used by
-    /// this process until then]`. Between the points, and from the start of the process
-    /// to the first one, it grew evenly. Empty if that describes the whole process.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// this process until then]`. Between the points, from the start of the process to the
+    /// first one and from the last one to its end, it grew evenly. Empty if it grew evenly
+    /// all the time.
     pub cpu_samples: Vec<(f64, f64)>,
     pub peak_rss_bytes: u64,
     /// Bytes read plus written, see [`CaptureMethod::io_label`].
     pub io_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     /// False if the process was still running when the measurement ended.
     pub exited: bool,
@@ -81,14 +83,6 @@ impl ProcessSpan {
     pub fn cpu_total_ms(&self) -> f64 {
         (self.cpu_user_ms + self.cpu_kernel_ms).max(0.0)
     }
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
-fn is_zero_u64(n: &u64) -> bool {
-    *n == 0
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,7 +104,6 @@ pub struct TimedLine {
     /// Plain text without escape sequences, cut after 200 characters.
     pub text: String,
     /// How often the line was redrawn in place (progress bars, spinners).
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub redraws: u32,
 }
 
@@ -120,18 +113,16 @@ pub struct StallEvent {
     pub start_ms: f64,
     pub end_ms: f64,
     pub duration_ms: f64,
-    /// Last non-empty line before the silence, or `(start)`.
-    pub after_line: String,
-    /// First non-empty line that ended it, or `(exit)`.
-    pub before_line: String,
+    /// Last non-empty line before the silence, `None` if it began with the command.
+    pub previous_line: Option<String>,
+    /// First non-empty line after it, `None` if it lasted until the command exited.
+    pub next_line: Option<String>,
     /// In-place redraws during the window: a spinner or progress bar was active.
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub redraws: u32,
-    /// CPU time the whole tree used during the window, from the samples in
-    /// [`ProcessSpan::cpu_samples`].
+    /// CPU time the whole tree used during the window, see [`ProcessSpan::cpu_samples`].
     pub cpu_ms: f64,
     /// The processes the command was waiting for, most relevant first. Parents that
-    /// merely waited for a listed child are left out.
+    /// merely waited for a listed child, without working themselves, are left out.
     pub active_processes: Vec<StallContributor>,
 }
 
@@ -140,7 +131,6 @@ pub struct StallContributor {
     /// Group name as in the waterfall, e.g. `rustc`.
     pub name: String,
     /// The member with the longest overlap, e.g. `syn` for `rustc --crate-name syn`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub count: usize,
     /// Time of the window covered by at least one process of the group.
@@ -189,14 +179,11 @@ pub struct Trace {
     pub processes: Vec<ProcessSpan>,
     pub lines: Vec<TimedLine>,
     /// Lines left out of `lines` because there were too many.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub dropped_lines: u64,
     /// Waits shorter than this are not in `stalls`.
     pub stall_threshold_ms: f64,
     pub stalls: Vec<StallEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_run: Option<MultiRunStats>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 

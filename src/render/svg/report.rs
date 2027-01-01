@@ -4,21 +4,20 @@ use std::fmt::Write;
 
 use super::canvas::{color, mono, num, sans, span, Anchor, Canvas, Span, LEFT, PAD, RIGHT, WIDTH};
 use super::parts::{self, finite, Note, Tile};
-use super::paths::hide_paths;
 use crate::analyze::{self, Lane, StallHint, Waterfall};
 use crate::model::{StallContributor, StallEvent, Trace};
-use crate::render::{format, ReportOptions};
-
-/// Below this average share of one core, a process mostly waited.
-const IDLE_CPU_SHARE: f64 = 0.10;
+use crate::render::paths::{hide_paths, public_command};
+use crate::render::{format, terminal, ReportOptions};
 
 const LABEL: f64 = 13.0;
 const INDENT: f64 = 14.0;
 const BAR: f64 = 10.0;
-/// Folded processes get a thin track each up to this many at once. Beyond that, the
-/// tracks would be too thin to see and the lane shows a profile of its parallelism.
-const MAX_TRACKS: usize = 10;
-const FOLDED_BAR: f64 = 28.0;
+/// For lanes with many processes at once.
+const HIGHEST_BAR: f64 = 28.0;
+/// Bars have the same height within this distance along the axis.
+const SLICE: f64 = 2.0;
+/// Small differences in CPU use would only make the image larger.
+const FILL_STEP: f64 = 2.5;
 const MIN_MARK: f64 = 1.5;
 
 pub(super) fn render(trace: &Trace, fall: &Waterfall, opts: &ReportOptions) -> String {
@@ -33,7 +32,7 @@ pub(super) fn render(trace: &Trace, fall: &Waterfall, opts: &ReportOptions) -> S
 }
 
 fn title(trace: &Trace) -> String {
-    format!("lagtree: {}", parts::brief(&trace.command_line()))
+    format!("lagtree: {}", parts::brief(&public_command(&trace.command_line(), &trace.cwd)))
 }
 
 fn description(trace: &Trace, stalls: &[StallEvent]) -> String {
@@ -67,7 +66,7 @@ fn header(c: &mut Canvas, trace: &Trace) -> f64 {
     c.text((RIGHT, 89.0), sans(13.0), Anchor::End, &caption, color::MUTED);
 
     let reserved = hero.width(&wall).max(150.0) + PAD;
-    let y = parts::command(c, &trace.command_line(), 50.0, reserved);
+    let y = parts::command(c, &public_command(&trace.command_line(), &trace.cwd), 50.0, reserved);
 
     let status = parts::exit_text(trace.exit_code, trace.interrupted);
     let tone = match (trace.interrupted, trace.exit_code) {
@@ -181,7 +180,7 @@ fn chart(c: &mut Canvas, trace: &Trace, fall: &Waterfall, stalls: &[StallEvent],
     legend(c, (scale.left, y), lanes, !stalls.is_empty());
 
     let row_min = if lanes.len() > 20 { 20.0 } else { 26.0 };
-    let heights: Vec<f64> = lanes.iter().map(|l| lane_height(l, &scale).max(row_min)).collect();
+    let heights: Vec<f64> = lanes.iter().map(|l| (bar_height(l) + 12.0).max(row_min)).collect();
     let axis_y = y + 28.0;
     let top = axis_y + 10.0;
     let bottom =
@@ -207,7 +206,7 @@ fn chart(c: &mut Canvas, trace: &Trace, fall: &Waterfall, stalls: &[StallEvent],
         c.spans(at, label_width - inset, mono(LABEL), Anchor::Start, spans);
         let time = lane_time(lane);
         c.text((time_right, middle + 4.5), mono(LABEL), Anchor::End, &time, color::MUTED);
-        bars(c, lane, &scale, middle);
+        bar(c, lane, &scale, trace.cpus, middle);
     }
 
     let y = badges(c, stalls, &scale, bottom);
@@ -271,128 +270,70 @@ fn connectors(c: &mut Canvas, lanes: &[Lane], centres: &[f64], indent: f64) {
     c.path(&data, &format!("stroke=\"{}\"", color::CONNECTOR));
 }
 
-fn lane_color(lane: &Lane) -> &'static str {
-    let lifetime: f64 = lane.intervals.iter().map(|(a, b)| finite(b - a)).sum();
-    let waited = finite(lane.cpu_ms) < IDLE_CPU_SHARE * lifetime;
-    if waited {
-        color::IDLE
-    } else {
-        color::BUSY
-    }
+/// A single process is as high as a bar, several at once stand on top of each other.
+fn bar_height(lane: &Lane) -> f64 {
+    (BAR + (lane.most_at_once - 1) as f64 * 4.0).min(HIGHEST_BAR)
 }
 
-/// How the processes of a folded lane are drawn.
-enum Folded {
-    /// Marks as `(x, width)`, one list per track. Processes that overlap in time are in
-    /// different tracks.
-    Tracks(Vec<Vec<(f64, f64)>>),
-    /// Too many at once for tracks.
-    Profile,
-}
-
-fn fold(lane: &Lane, scale: &Scale) -> Folded {
-    let mut intervals = lane.intervals.clone();
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut ends: Vec<f64> = Vec::new();
-    let mut tracks: Vec<Vec<(f64, f64)>> = Vec::new();
-    for (start, end) in intervals {
-        let (x, width) = scale.mark((start, end));
-        let track = match ends.iter().position(|e| *e <= start) {
-            Some(t) => t,
-            None if tracks.len() == MAX_TRACKS => return Folded::Profile,
-            None => {
-                ends.push(0.0);
-                tracks.push(Vec::new());
-                tracks.len() - 1
-            }
-        };
-        ends[track] = end;
-        // Leave a gap between neighbours, and join marks that are too close for one.
-        let width = (width - 1.0).max(MIN_MARK);
-        match tracks[track].last_mut() {
-            Some(last) if x < last.0 + last.1 + 0.5 => last.1 = (x + width - last.0).max(last.1),
-            _ => tracks[track].push((x, width)),
-        }
-    }
-    Folded::Tracks(tracks)
-}
-
-fn track_pitch(tracks: usize) -> f64 {
-    (FOLDED_BAR / tracks.max(1) as f64).min(if tracks > 1 { 5.0 } else { BAR })
-}
-
-fn lane_height(lane: &Lane, scale: &Scale) -> f64 {
-    let bar = match fold(lane, scale) {
-        Folded::Tracks(t) => t.len() as f64 * track_pitch(t.len()),
-        Folded::Profile => FOLDED_BAR,
+/// For every slice of the axis, how high the running processes of the lane reach, and how
+/// much of that is filled because they used CPU time.
+fn heights(lane: &Lane, scale: &Scale, cpus: u32) -> (Vec<f64>, Vec<f64>) {
+    let slices = (scale.width / SLICE) as usize;
+    let running = analyze::density(lane, scale.wall_ms, slices);
+    let load = analyze::load(lane, scale.wall_ms, cpus, slices);
+    let slice = |(running, load): (f32, Option<f32>)| {
+        let Some(load) = load else { return (0.0, 0.0) };
+        // Both are shares of the most that this lane ever had at once, so that this is
+        // the load of the processes that ran in this slice.
+        let load = f64::from(load / running).min(1.0);
+        // Without overlaps, slices that are covered partly are no reason for a lower bar.
+        let running = if lane.most_at_once == 1 { 1.0 } else { f64::from(running) };
+        // A lone process among hundreds counts as well, it may be the one to wait for.
+        let height = (running * bar_height(lane)).round().max(BAR / 2.0);
+        (height, ((height * load / FILL_STEP).round() * FILL_STEP).min(height))
     };
-    bar + 12.0
+    running.into_iter().zip(load).map(slice).unzip()
 }
 
-fn bars(c: &mut Canvas, lane: &Lane, scale: &Scale, middle: f64) {
-    let fill = format!("fill=\"{}\"", lane_color(lane));
-    if let [interval] = lane.intervals[..] {
-        let (x, width) = scale.mark(interval);
-        c.rect((x, middle - BAR / 2.0), (width, BAR), (width / 2.0).min(3.0), &fill);
-        return;
-    }
-    match fold(lane, scale) {
-        Folded::Tracks(tracks) => {
-            let pitch = track_pitch(tracks.len());
-            let height = if tracks.len() > 1 { pitch - 1.0 } else { pitch };
-            let top = middle - pitch * tracks.len() as f64 / 2.0;
-            let mut data = String::new();
-            for (i, track) in tracks.iter().enumerate() {
-                let y = top + i as f64 * pitch;
-                for (x, width) in track {
-                    let (x, y, w, h) = (num(*x), num(y), num(*width), num(height));
-                    let _ = write!(data, "M{x} {y}h{w}v{h}h-{w}z");
-                }
-            }
-            c.path(&data, &fill);
-        }
-        Folded::Profile => c.path(&profile(lane, scale, middle), &fill),
-    }
-}
-
-/// A step chart of how many processes of the lane ran at a time.
-fn profile(lane: &Lane, scale: &Scale, middle: f64) -> String {
-    let buckets = (scale.width / 2.0) as usize;
-    let step = scale.width / buckets as f64;
-    let base = middle + FOLDED_BAR / 2.0;
+/// A step chart on the line `base`. Equal neighbours share one step.
+fn steps(heights: &[f64], left: f64, base: f64) -> String {
     let mut data = String::new();
+    let mut slice = 0;
     let mut previous = 0.0;
-    for (i, level) in analyze::density(lane, scale.wall_ms, buckets).into_iter().enumerate() {
-        let level = finite(f64::from(level)).min(1.0);
-        // Show a lone process among hundreds too.
-        let height = if level > 0.0 { (level * FOLDED_BAR).max(MIN_MARK) } else { 0.0 };
-        if (height - previous).abs() < 0.05 {
-            continue;
+    for equal in heights.chunk_by(|a, b| a == b) {
+        let (x, height) = (num(left + slice as f64 * SLICE), equal[0]);
+        slice += equal.len();
+        if previous == 0.0 && height > 0.0 {
+            let _ = write!(data, "M{x} {}V{}", num(base), num(base - height));
+        } else if previous > 0.0 {
+            let _ = write!(data, "H{x}V{}", num(base - height));
         }
-        let x = num(scale.left + i as f64 * step);
-        if previous == 0.0 {
-            let _ = write!(data, "M{x} {}", num(base));
-        }
-        let _ = write!(data, "H{x}V{}", num(base - height));
-        if height == 0.0 {
+        if previous > 0.0 && height == 0.0 {
             data.push('z');
         }
         previous = height;
     }
     if previous > 0.0 {
-        let _ = write!(data, "H{}V{}z", num(scale.left + scale.width), num(base));
+        let _ = write!(data, "H{}V{}z", num(left + slice as f64 * SLICE), num(base));
     }
     data
 }
 
-fn legend(c: &mut Canvas, at: (f64, f64), lanes: &[Lane], waits: bool) {
-    let has = |color| lanes.iter().any(|l| lane_color(l) == color);
-    let mut items = Vec::new();
-    if has(color::BUSY) {
-        items.push((color::BUSY, "used CPU".to_string()));
+fn bar(c: &mut Canvas, lane: &Lane, scale: &Scale, cpus: u32, middle: f64) {
+    let (running, busy) = heights(lane, scale, cpus);
+    let base = middle + bar_height(lane) / 2.0;
+    for (heights, fill) in [(running, color::TRACK), (busy, color::BUSY)] {
+        c.path(&steps(&heights, scale.left, base), &format!("fill=\"{fill}\""));
     }
-    if has(color::IDLE) {
-        items.push((color::IDLE, "mostly idle (under 10% CPU)".to_string()));
+}
+
+fn legend(c: &mut Canvas, at: (f64, f64), lanes: &[Lane], waits: bool) {
+    let mut items = Vec::new();
+    if !lanes.is_empty() {
+        let several = lanes.iter().any(|l| l.most_at_once > 1);
+        let running = if several { "running, taller is more at once" } else { "running" };
+        items.push((color::TRACK, running.to_string()));
+        items.push((color::BUSY, "using CPU".to_string()));
     }
     let mut x = parts::legend(c, at, &items);
     if waits {
@@ -533,22 +474,21 @@ fn wait(c: &mut Canvas, rank: usize, stall: &StallEvent, cwd: &str, y: f64) {
 
     let room = LINES - CULPRIT - 24.0;
     c.spans((CULPRIT, first), room, mono(LABEL), Anchor::Start, &culprits(stall, cwd, room));
-    // Without a process there is no CPU time to judge by.
-    if !stall.active_processes.is_empty() {
+    let hint_font = sans(12.5);
+    let fits = |hint: &String| hint_font.width(hint) <= room - 14.0;
+    if let Some(hint) = terminal::hint_forms(stall).into_iter().find(fits) {
         c.circle((CULPRIT + 4.0, second - 4.5), 4.0, &hint_dot(stall));
-        let font = sans(12.5);
-        let hint = font.fit(&hint(stall), room - 14.0);
-        c.text((CULPRIT + 14.0, second), font, Anchor::Start, &hint, color::MUTED);
+        c.text((CULPRIT + 14.0, second), hint_font, Anchor::Start, &hint, color::MUTED);
     }
 
     let font = mono(12.5);
-    for (at, word, line) in
-        [(first, "after", &stall.after_line), (second, "until", &stall.before_line)]
-    {
+    let previous = parts::line_name(stall.previous_line.as_deref(), "the start", cwd);
+    let next = parts::line_name(stall.next_line.as_deref(), "the exit", cwd);
+    for (at, word, (line, fill)) in [(first, "after", previous), (second, "until", next)] {
         c.text((LINES, at), sans(12.5), Anchor::Start, word, color::MUTED);
         let x = LINES + 42.0;
-        let line = font.fit(&hide_paths(line, cwd), RIGHT - x);
-        c.spans((x, at), RIGHT - x, font, Anchor::Start, &[span(line, color::TEXT)]);
+        let line = font.fit(&line, RIGHT - x);
+        c.spans((x, at), RIGHT - x, font, Anchor::Start, &[span(line, fill)]);
     }
 }
 
@@ -583,22 +523,11 @@ fn culprits(stall: &StallEvent, cwd: &str, max: f64) -> Vec<Span> {
     spans
 }
 
-fn hint(stall: &StallEvent) -> String {
-    let kind = match analyze::stall_hint(stall) {
-        StallHint::CpuBound => "CPU-bound",
-        StallHint::Waiting => "mostly waiting",
-        StallHint::Mixed => "partly waiting",
-    };
-    let cpu = format::duration(finite(stall.cpu_ms));
-    // The command kept redrawing a line, e.g. a progress bar or a spinner.
-    let redraws = if stall.redraws > 0 { ", progress shown" } else { "" };
-    format!("{kind}, ~{cpu} CPU{redraws}")
-}
-
+/// In the colours of the bars.
 fn hint_dot(stall: &StallEvent) -> String {
     match analyze::stall_hint(stall) {
         StallHint::CpuBound => format!("fill=\"{}\"", color::BUSY),
-        StallHint::Waiting => format!("fill=\"{}\"", color::IDLE),
+        StallHint::Waiting => format!("fill=\"{}\"", color::TRACK),
         StallHint::Mixed => format!("fill=\"{}\" fill-opacity=\"0.6\"", color::BUSY),
     }
 }
@@ -625,7 +554,8 @@ mod tests {
 
     const SCALE: Scale = Scale { left: 100.0, width: 500.0, wall_ms: 1_000.0 };
 
-    fn folded(intervals: &[(f64, f64)]) -> Lane {
+    /// A lane whose processes use `load` of a core each.
+    fn lane(intervals: &[(f64, f64)], most_at_once: usize, load: f64) -> Lane {
         Lane {
             name: "cc".into(),
             detail: None,
@@ -638,26 +568,56 @@ mod tests {
             peak_rss_bytes: 0,
             io_bytes: 0,
             intervals: intervals.to_vec(),
+            most_at_once,
+            cpu_pieces: crate::testdata::even_cpu(intervals, load),
             still_running: false,
         }
     }
 
-    fn tracks(intervals: &[(f64, f64)]) -> Option<Vec<usize>> {
-        match fold(&folded(intervals), &SCALE) {
-            Folded::Tracks(t) => Some(t.iter().map(Vec::len).collect()),
-            Folded::Profile => None,
+    /// Both heights in four of the 250 slices.
+    fn sample(lane: &Lane, cpus: u32) -> [(f64, f64); 4] {
+        let (running, busy) = heights(lane, &SCALE, cpus);
+        [10, 90, 160, 240].map(|i| (running[i], busy[i]))
+    }
+
+    #[test]
+    fn bars_show_what_ran_and_what_used_cpu() {
+        let idle = lane(&[(0.0, 500.0)], 1, 0.05);
+        assert_eq!(sample(&idle, 4), [(10.0, 0.0), (10.0, 0.0), (0.0, 0.0), (0.0, 0.0)]);
+        let half = lane(&[(0.0, 500.0), (900.0, 1_000.0)], 1, 0.5);
+        assert_eq!(sample(&half, 4), [(10.0, 5.0), (10.0, 5.0), (0.0, 0.0), (10.0, 5.0)]);
+        // A slice of 4 ms of which only one was covered is not lower than the others.
+        let (running, _) = heights(&lane(&[(0.0, 501.0)], 1, 0.5), &SCALE, 4);
+        assert_eq!(running[124..127], [10.0, 10.0, 0.0]);
+        // Two processes at first, then one of them. Threads do not exceed the processes.
+        let two = lane(&[(0.0, 1_000.0), (0.0, 300.0)], 2, 3.0);
+        assert_eq!(sample(&two, 4), [(14.0, 14.0), (7.0, 7.0), (7.0, 7.0), (7.0, 7.0)]);
+        // With more processes than CPUs, a busy machine is all there is.
+        let many = lane(&[(0.0, 1_000.0); 20], 20, 0.2);
+        assert_eq!(sample(&many, 4)[0], (28.0, 27.5));
+        assert_eq!(sample(&many, 64)[0], (28.0, 5.0));
+        // The last one of many is still easy to see.
+        let mut last = vec![(0.0, 100.0); 20];
+        last.push((0.0, 1_000.0));
+        assert_eq!(sample(&lane(&last, 21, 1.0), 64)[1], (5.0, 5.0));
+    }
+
+    #[test]
+    fn short_processes_stay_visible() {
+        for (start, end) in [(0.0, 0.0), (400.1, 400.2), (1_000.0, 1_000.0)] {
+            let (running, _) = heights(&lane(&[(start, end)], 1, 1.0), &SCALE, 4);
+            assert_eq!(running.iter().filter(|h| **h == BAR).count(), 1, "{start} to {end}");
         }
     }
 
     #[test]
-    fn overlapping_processes_get_their_own_track() {
-        assert_eq!(tracks(&[(0.0, 400.0), (400.0, 900.0)]), Some(vec![2]));
-        assert_eq!(tracks(&[(500.0, 900.0), (0.0, 600.0)]), Some(vec![1, 1]));
-        assert_eq!(tracks(&[(0.0, 400.0), (100.0, 200.0), (300.0, 900.0)]), Some(vec![1, 2]));
-        // Too close to tell apart: one mark.
-        assert_eq!(tracks(&[(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]), Some(vec![1]));
-        assert_eq!(tracks(&[(0.0, 900.0); MAX_TRACKS]).map(|t| t.len()), Some(MAX_TRACKS));
-        assert_eq!(tracks(&[(0.0, 900.0); MAX_TRACKS + 1]), None);
+    fn equal_neighbours_share_a_step() {
+        assert_eq!(
+            steps(&[0.0, 5.0, 5.0, 0.0, 2.0], 100.0, 50.0),
+            "M102 50V45H106V50zM108 50V48H110V50z"
+        );
+        assert_eq!(steps(&[5.0, 2.5], 0.0, 50.0), "M0 50V45H2V47.5H4V50z");
+        assert_eq!(steps(&[0.0; 9], 0.0, 50.0), "");
     }
 
     #[test]
@@ -669,7 +629,7 @@ mod tests {
 
     #[test]
     fn deep_trees_leave_room_for_names() {
-        let mut lanes = vec![folded(&[(0.0, 1.0)]); 2];
+        let mut lanes = vec![lane(&[(0.0, 1.0)], 1, 1.0); 2];
         assert_eq!(indent(&lanes), INDENT);
         lanes[1].depth = 65;
         assert_eq!(indent(&lanes), 2.0);

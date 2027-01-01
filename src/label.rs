@@ -811,7 +811,20 @@ fn powershell_label(name: &str, mut args: Words) -> Label {
 /// Tools whose first argument says what they do, each with the options that take a
 /// value and may come before it.
 const TOOLS: &[(&str, &[&str])] = &[
-    ("git", &["-C", "-c", "--git-dir", "--work-tree", "--namespace"]),
+    (
+        "git",
+        &[
+            "-C",
+            "-c",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--config-env",
+            "--attr-source",
+            // Only used by git itself, for example while it clones with --depth.
+            "--shallow-file",
+        ],
+    ),
     ("cargo", &["-C", "-Z", "--config", "--color"]),
     ("docker", &["-H", "-c", "-l", "--host", "--context", "--config", "--log-level"]),
     ("podman", &["--url", "--connection", "--log-level", "--root"]),
@@ -1172,6 +1185,12 @@ mod tests {
         check(&[
             ("git.exe", "git -C sub -c core.x=y fetch --quiet origin", "git fetch"),
             ("git", "git --version", "git"),
+            (
+                "git.exe",
+                "git --shallow-file C:/w/.git/shallow.lock index-pack --stdin --fix-thin",
+                "git index-pack",
+            ),
+            ("git", "git --config-env http.x=Y --attr-source HEAD~1 status", "git status"),
             ("cargo", "cargo +nightly --config x build --release", "cargo build"),
             ("docker", "docker --context remote build -t x .", "docker build"),
             ("go", "go build ./...", "go build"),

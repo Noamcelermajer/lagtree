@@ -7,8 +7,10 @@ use crate::model::{ProcessSpan, StallContributor, StallEvent, TimedLine, Trace};
 
 /// Siblings with the same name are folded into one lane from this number on.
 const FOLD_FROM: usize = 3;
-/// A process whose children cover this share of its time merely waited for them.
+/// A process whose children cover this share of its time waited for them...
 const WAITED_SHARE: f64 = 0.8;
+/// ...unless it kept a core busy for this share of the time itself.
+const WORKED_SHARE: f64 = 0.2;
 /// Overlaps that differ by less than this share are ordered by CPU time instead.
 const SIMILAR_SHARE: f64 = 0.05;
 /// Groups that were active for less than this share of a stall did not cause it.
@@ -36,8 +38,20 @@ pub struct Lane {
     pub io_bytes: u64,
     /// `(start_ms, end_ms)` of every process in the lane.
     pub intervals: Vec<(f64, f64)>,
+    /// How many processes of the lane ran at the same time at most.
+    pub most_at_once: usize,
+    /// When the processes used their CPU time. Covers all of their `intervals`.
+    pub cpu_pieces: Vec<CpuPiece>,
     /// At least one process was still running when the measurement ended.
     pub still_running: bool,
+}
+
+/// A part of the life of a process in which its CPU time grew evenly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuPiece {
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub cpu_ms: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -205,6 +219,24 @@ impl<'a> Tree<'a> {
         sane_ms(self.processes[index].cpu_total_ms())
     }
 
+    /// The CPU time used until certain points in time, from the start to the end of the
+    /// process. Both values ascend, whatever the samples look like.
+    fn cpu_curve(&self, index: usize) -> Vec<(f64, f64)> {
+        let (start_ms, end_ms) = self.spans[index];
+        let total = self.cpu_ms(index);
+        let mut last = (start_ms, 0.0);
+        let mut curve = vec![last];
+        for &(ms, cpu) in &self.processes[index].cpu_samples {
+            if ms > last.0 && ms < end_ms && cpu >= last.1 {
+                // Samples are rounded, so they can exceed the total a little.
+                last = (ms, cpu.min(total));
+                curve.push(last);
+            }
+        }
+        curve.push((end_ms, total));
+        curve
+    }
+
     fn compare_starts(&self, a: usize, b: usize) -> std::cmp::Ordering {
         self.spans[a].0.total_cmp(&self.spans[b].0).then(a.cmp(&b))
     }
@@ -240,6 +272,7 @@ impl<'a> Tree<'a> {
             .reduce(|a, b| if self.duration_ms(b) > self.duration_ms(a) { b } else { a })
             .unwrap_or(self.root);
         let intervals: Vec<(f64, f64)> = members.iter().map(|&m| self.spans[m]).collect();
+        let cpu_pieces = members.iter().flat_map(|&m| pieces(&self.cpu_curve(m))).collect();
         let processes = || members.iter().map(|&m| &self.processes[m]);
         let label = &self.labels[longest];
         let lane = Lane {
@@ -253,7 +286,9 @@ impl<'a> Tree<'a> {
             cpu_ms: members.iter().map(|&m| self.cpu_ms(m)).sum(),
             peak_rss_bytes: processes().map(|p| p.peak_rss_bytes).max().unwrap_or(0),
             io_bytes: processes().fold(0, |sum, p| sum.saturating_add(p.io_bytes)),
+            most_at_once: most_at_once(&intervals),
             intervals,
+            cpu_pieces,
             still_running: processes().any(|p| !p.exited),
         };
         let score = if processes().all(is_console_host) { 0.0 } else { lane.busy_ms + lane.cpu_ms };
@@ -358,52 +393,120 @@ fn union_ms(sorted: &[(f64, f64)]) -> f64 {
     total
 }
 
-/// How busy a lane was in each of `buckets` equal slices of the run, as the average
-/// number of running processes divided by the lane's highest average. `0.0` means idle.
-pub fn density(lane: &Lane, wall_ms: f64, buckets: usize) -> Vec<f32> {
-    let wall_ms = sane_ms(wall_ms);
-    if wall_ms == 0.0 || buckets == 0 {
-        return vec![0.0; buckets];
-    }
-    // Rounding errors at a bucket's edge must not make the next bucket look active.
-    const SLIVER: f64 = 1e-6;
-    // Processes too short to measure still leave a mark.
-    const MARK: f64 = 1e-3;
+/// How many of the intervals overlap at most. One that ends when the next one starts does
+/// not overlap it.
+fn most_at_once(intervals: &[(f64, f64)]) -> usize {
+    let mut changes: Vec<(f64, i32)> =
+        intervals.iter().flat_map(|&(start, end)| [(start, 1), (end, -1)]).collect();
+    changes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut running = 0;
+    let most = changes.into_iter().map(|(_, change)| {
+        running += change;
+        running
+    });
+    // Without a duration, a process ends before it starts here.
+    most.max().unwrap_or(0).max(1) as usize
+}
 
-    // Average number of processes that cover a bucket partly.
-    let mut partial = vec![0.0f64; buckets];
-    // Changes in the number of processes that cover whole buckets.
-    let mut steps = vec![0i64; buckets + 1];
-    let scale = buckets as f64 / wall_ms;
-    for &(start, end) in &lane.intervals {
-        let from = clamp_ms(start, wall_ms) * scale;
-        let to = (clamp_ms(end, wall_ms) * scale).max(from);
-        let first = (from as usize).min(buckets - 1);
-        let last = (to as usize).min(buckets - 1);
-        if to - from < MARK {
-            partial[first] += MARK;
-        } else if first == last {
-            partial[first] += to - from;
-        } else {
-            let head = (first + 1) as f64 - from;
-            let tail = to - last as f64;
-            partial[first] += if head > SLIVER { head } else { 0.0 };
-            partial[last] += if tail > SLIVER { tail } else { 0.0 };
-            steps[first + 1] += 1;
-            steps[last] -= 1;
+fn pieces(curve: &[(f64, f64)]) -> Vec<CpuPiece> {
+    let piece =
+        |p: &[(f64, f64)]| CpuPiece { start_ms: p[0].0, end_ms: p[1].0, cpu_ms: p[1].1 - p[0].1 };
+    curve.windows(2).map(piece).collect()
+}
+
+/// Value of a [`Tree::cpu_curve`] at a point in time.
+fn value_at(curve: &[(f64, f64)], ms: f64) -> f64 {
+    match curve.partition_point(|p| p.0 <= ms) {
+        0 => 0.0,
+        next if next == curve.len() => curve[next - 1].1,
+        next => {
+            let (a, b) = (curve[next - 1], curve[next]);
+            a.1 + (b.1 - a.1) * (ms - a.0) / (b.0 - a.0)
         }
     }
+}
 
-    let mut running = 0i64;
-    for (value, step) in partial.iter_mut().zip(&steps) {
-        running += step;
-        *value += running as f64;
+/// Cut the run into `buckets` equal slices and spread `(start_ms, end_ms, amount)` over
+/// those it touches. `None` for slices that nothing touches.
+fn spread(
+    parts: impl Iterator<Item = (f64, f64, f64)>,
+    wall_ms: f64,
+    buckets: usize,
+) -> Vec<Option<f64>> {
+    let wall_ms = sane_ms(wall_ms);
+    if wall_ms == 0.0 || buckets == 0 {
+        return vec![None; buckets];
     }
-    let highest = partial.iter().copied().fold(0.0, f64::max);
-    if highest == 0.0 {
-        return vec![0.0; buckets];
+    // Rounding errors at the edge of a slice must not touch the next one.
+    const SLIVER: f64 = 1e-6;
+    let position = |ms: f64| {
+        let at = clamp_ms(ms, wall_ms) / wall_ms * buckets as f64;
+        if (at - at.round()).abs() < SLIVER {
+            at.round()
+        } else {
+            at
+        }
+    };
+
+    // What falls into slices that are covered partly.
+    let mut partly = vec![0.0; buckets];
+    // Changes in the amount per slice, for parts that cover whole slices.
+    let mut rates = vec![0.0; buckets + 1];
+    // Changes in the number of parts that touch a slice.
+    let mut touching = vec![0i64; buckets + 1];
+    for (start_ms, end_ms, amount) in parts {
+        let from = position(start_ms);
+        let to = position(end_ms).max(from);
+        let first = (from as usize).min(buckets - 1);
+        let last = (to.ceil() as usize).saturating_sub(1).clamp(first, buckets - 1);
+        touching[first] += 1;
+        touching[last + 1] -= 1;
+        if first == last {
+            partly[first] += amount;
+            continue;
+        }
+        let rate = amount / (to - from);
+        partly[first] += rate * ((first + 1) as f64 - from);
+        partly[last] += rate * (to - last as f64);
+        rates[first + 1] += rate;
+        rates[last] -= rate;
     }
-    partial.into_iter().map(|v| (v / highest) as f32).collect()
+
+    let (mut rate, mut count) = (0.0, 0);
+    partly
+        .into_iter()
+        .zip(rates.iter().zip(&touching))
+        .map(|(partly, (rate_change, count_change))| {
+            rate += rate_change;
+            count += count_change;
+            (count > 0).then_some((partly + rate).max(0.0))
+        })
+        .collect()
+}
+
+/// How hard a lane worked in each of `buckets` equal slices of the run: the CPU time it
+/// used, divided by what it could have used. That is one core for each of the most
+/// processes it ever had at once, as far as the machine has that many. `None` where no
+/// process of the lane ran.
+pub fn load(lane: &Lane, wall_ms: f64, cpus: u32, buckets: usize) -> Vec<Option<f32>> {
+    let cores = lane.most_at_once.clamp(1, cpus.max(1) as usize);
+    let possible_ms = sane_ms(wall_ms) / buckets as f64 * cores as f64;
+    let parts = lane.cpu_pieces.iter().map(|p| (p.start_ms, p.end_ms, p.cpu_ms));
+    // A process with several threads can use more than the one core it is granted here.
+    let share = |cpu_ms: f64| (cpu_ms / possible_ms).min(1.0) as f32;
+    spread(parts, wall_ms, buckets).into_iter().map(|cpu_ms| cpu_ms.map(share)).collect()
+}
+
+/// The average number of running processes in each of `buckets` equal slices of the run,
+/// divided by the lane's highest average. `0.0` means that none was running.
+pub fn density(lane: &Lane, wall_ms: f64, buckets: usize) -> Vec<f32> {
+    // Processes too short to measure still leave a mark.
+    let least_ms = sane_ms(wall_ms) / buckets as f64 * 1e-3;
+    let parts =
+        lane.intervals.iter().map(|&(start, end)| (start, end, (end - start).max(least_ms)));
+    let running = spread(parts, wall_ms, buckets);
+    let highest = running.iter().flatten().copied().fold(f64::MIN_POSITIVE, f64::max);
+    running.into_iter().map(|ms| (ms.unwrap_or(0.0) / highest) as f32).collect()
 }
 
 /// The longest waits between output lines, longest first, with their likely causes.
@@ -414,51 +517,28 @@ pub fn find_stalls(
     min_ms: f64,
     max: usize,
 ) -> Vec<StallEvent> {
-    let wall_ms = sane_ms(wall_ms);
-    let mut windows: Vec<Window> = lines
-        .iter()
-        .enumerate()
-        .map(|(line, l)| {
-            // Lines may have been dropped, so only the delta tells how long the
-            // silence before a line was.
-            let end_ms = clamp_ms(l.ts_ms, wall_ms);
-            Window { start_ms: clamp_ms(l.ts_ms - sane_ms(l.delta_ms), end_ms), end_ms, line }
-        })
-        .collect();
-    let last_ms = lines.last().map_or(0.0, |l| clamp_ms(l.ts_ms, wall_ms));
-    windows.push(Window { start_ms: last_ms, end_ms: wall_ms, line: lines.len() });
-
-    // The tolerance makes up for the subtraction above.
-    let min_ms = sane_ms(min_ms) - 1e-6;
-    windows.retain(|w| w.duration_ms() > 0.0 && w.duration_ms() >= min_ms);
+    let mut windows = windows(lines, wall_ms);
+    windows.retain(|w| w.lasts(min_ms));
     windows.sort_by(|a, b| b.duration_ms().total_cmp(&a.duration_ms()));
     windows.truncate(max);
     if windows.is_empty() {
         return Vec::new();
     }
 
-    let tree = (!processes.is_empty()).then(|| Tree::new(processes, wall_ms));
-    let helpers = tree.as_ref().map_or(Vec::new(), Tree::helpers);
+    let activity = (!processes.is_empty()).then(|| Activity::new(processes, wall_ms));
     windows
         .into_iter()
         .map(|w| {
             let (cpu_ms, active_processes) =
-                tree.as_ref().map_or((0.0, Vec::new()), |t| t.activity(&helpers, &w));
+                activity.as_ref().map_or((0.0, Vec::new()), |a| a.during(&w));
             let text =
                 |l: &TimedLine| Some(l.text.trim()).filter(|t| !t.is_empty()).map(str::to_string);
             StallEvent {
                 start_ms: w.start_ms,
                 end_ms: w.end_ms,
                 duration_ms: w.duration_ms(),
-                after_line: lines[..w.line]
-                    .iter()
-                    .rev()
-                    .find_map(text)
-                    .unwrap_or_else(|| "(start)".to_string()),
-                before_line: lines[w.line..]
-                    .iter()
-                    .find_map(text)
-                    .unwrap_or_else(|| "(exit)".to_string()),
+                previous_line: lines[..w.line].iter().rev().find_map(text),
+                next_line: lines[w.line..].iter().find_map(text),
                 redraws: lines.get(w.line).map_or(0, |l| l.redraws),
                 cpu_ms,
                 active_processes,
@@ -468,17 +548,36 @@ pub fn find_stalls(
 }
 
 /// A time without new output.
-struct Window {
+pub(crate) struct Window {
     start_ms: f64,
     end_ms: f64,
     /// Index of the line that ended it, or the number of lines if it was the exit.
-    line: usize,
+    pub line: usize,
 }
 
 impl Window {
-    fn duration_ms(&self) -> f64 {
+    pub fn duration_ms(&self) -> f64 {
         self.end_ms - self.start_ms
     }
+
+    /// Long enough for a stall. The tolerance makes up for rounding errors.
+    pub fn lasts(&self, min_ms: f64) -> bool {
+        self.duration_ms() > 0.0 && self.duration_ms() >= sane_ms(min_ms) - 1e-6
+    }
+}
+
+/// The time before every line and before the exit.
+pub(crate) fn windows(lines: &[TimedLine], wall_ms: f64) -> Vec<Window> {
+    let wall_ms = sane_ms(wall_ms);
+    let before_line = |(line, l): (usize, &TimedLine)| {
+        // Lines may have been dropped, so only the delta tells how long the silence
+        // before a line was.
+        let end_ms = clamp_ms(l.ts_ms, wall_ms);
+        Window { start_ms: clamp_ms(l.ts_ms - sane_ms(l.delta_ms), end_ms), end_ms, line }
+    };
+    let last_ms = lines.last().map_or(0.0, |l| clamp_ms(l.ts_ms, wall_ms));
+    let before_exit = Window { start_ms: last_ms, end_ms: wall_ms, line: lines.len() };
+    lines.iter().enumerate().map(before_line).chain([before_exit]).collect()
 }
 
 /// The part of a process that falls into a window.
@@ -493,6 +592,15 @@ impl Active {
     fn overlap_ms(&self) -> f64 {
         self.end_ms - self.start_ms
     }
+}
+
+/// Answers what the processes did during a window.
+struct Activity<'a> {
+    tree: Tree<'a>,
+    /// See [`Tree::helpers`].
+    helpers: Vec<bool>,
+    /// See [`Tree::cpu_curve`].
+    cpu: Vec<Vec<(f64, f64)>>,
 }
 
 impl Tree<'_> {
@@ -515,20 +623,27 @@ impl Tree<'_> {
             .map(|i| is_console_host(&self.processes[i]) || idles_beside_parent(i))
             .collect()
     }
+}
+
+impl<'a> Activity<'a> {
+    /// `processes` must not be empty.
+    fn new(processes: &'a [ProcessSpan], wall_ms: f64) -> Self {
+        let tree = Tree::new(processes, wall_ms);
+        let cpu = (0..processes.len()).map(|i| tree.cpu_curve(i)).collect();
+        Self { helpers: tree.helpers(), cpu, tree }
+    }
 
     /// CPU time of the whole tree during the window, and what the command waited for.
-    fn activity(&self, helpers: &[bool], window: &Window) -> (f64, Vec<StallContributor>) {
+    fn during(&self, window: &Window) -> (f64, Vec<StallContributor>) {
+        let tree = &self.tree;
         let mut tree_cpu_ms = 0.0;
         let mut active = Vec::new();
-        for (index, &(start, end)) in self.spans.iter().enumerate() {
-            let (start_ms, end_ms) = (start.max(window.start_ms), end.min(window.end_ms));
-            if end_ms < start_ms {
-                continue;
-            }
-            let life = end - start;
-            let share = if life > 0.0 { (end_ms - start_ms) / life } else { 1.0 };
-            let cpu_ms = self.cpu_ms(index) * share;
+        for (index, &(start, end)) in tree.spans.iter().enumerate() {
+            let used_until = |ms: f64| value_at(&self.cpu[index], ms);
+            // Rounding must not make it negative.
+            let cpu_ms = (used_until(window.end_ms) - used_until(window.start_ms)).max(0.0);
             tree_cpu_ms += cpu_ms;
+            let (start_ms, end_ms) = (start.max(window.start_ms), end.min(window.end_ms));
             if end_ms > start_ms {
                 active.push(Active { index, start_ms, end_ms, cpu_ms });
             }
@@ -537,8 +652,8 @@ impl Tree<'_> {
 
         // What the children of each process cover, sorted by start.
         let mut children: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
-        for child in active.iter().filter(|a| !helpers[a.index]) {
-            if let Some(parent) = self.parents[child.index] {
+        for child in active.iter().filter(|a| !self.helpers[a.index]) {
+            if let Some(parent) = tree.parents[child.index] {
                 children.entry(parent).or_default().push((child.start_ms, child.end_ms));
             }
         }
@@ -552,13 +667,14 @@ impl Tree<'_> {
                 union_ms(&clipped) >= WAITED_SHARE * a.overlap_ms()
             })
         };
-        let is_host = |a: &Active| is_console_host(&self.processes[a.index]);
+        let worked = |a: &Active| a.cpu_ms >= WORKED_SHARE * a.overlap_ms();
+        let is_host = |a: &Active| is_console_host(&tree.processes[a.index]);
         let only_hosts = active.iter().all(is_host);
         // Never removes everything: the tree has no cycles, so some active process
         // has no active child.
-        active.retain(|a| !waited(a) && (only_hosts || !is_host(a)));
+        active.retain(|a| (worked(a) || !waited(a)) && (only_hosts || !is_host(a)));
 
-        let groups = group_by_name(active, |a| &self.labels[a.index].name);
+        let groups = group_by_name(active, |a| &tree.labels[a.index].name);
         let contributors = groups.into_iter().map(|(name, members)| {
             let spans: Vec<(f64, f64)> = members.iter().map(|m| (m.start_ms, m.end_ms)).collect();
             let longest = members
@@ -567,7 +683,7 @@ impl Tree<'_> {
                 .map(|m| m.index);
             StallContributor {
                 name: name.clone(),
-                detail: longest.and_then(|i| self.labels[i].detail.clone()),
+                detail: longest.and_then(|i| tree.labels[i].detail.clone()),
                 count: members.len(),
                 overlap_ms: union_ms(&spans).min(window.duration_ms()),
                 cpu_ms: members.iter().map(|m| m.cpu_ms).sum(),
@@ -619,7 +735,7 @@ pub fn totals(processes: &[ProcessSpan]) -> Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdata::{build_trace, line, random_trace, span, Rng};
+    use crate::testdata::{build_trace, idle, line, random_trace, span, Rng};
 
     fn trace_of(processes: Vec<ProcessSpan>, wall_ms: f64) -> Trace {
         Trace { processes, wall_ms, ..build_trace() }
@@ -641,6 +757,13 @@ mod tests {
         let mut lane = waterfall(&trace_of(all, tree_wall), false, 0).lanes.remove(0);
         lane.intervals = intervals.to_vec();
         lane
+    }
+
+    /// A process with a given CPU time and samples.
+    fn sampled(mut p: ProcessSpan, cpu_ms: f64, samples: &[(f64, f64)]) -> ProcessSpan {
+        (p.cpu_user_ms, p.cpu_kernel_ms) = (cpu_ms, 0.0);
+        p.cpu_samples = samples.to_vec();
+        p
     }
 
     fn names(s: &StallEvent) -> Vec<(&str, usize)> {
@@ -773,6 +896,8 @@ mod tests {
         let w = waterfall(&trace_of(vec![span(1, None, "x", 0.0, 5.0)], 0.0), true, 5);
         assert_eq!((w.lanes[0].end_ms, w.lanes[0].busy_ms), (0.0, 0.0));
         assert_eq!(density(&w.lanes[0], 0.0, 4), [0.0; 4]);
+        assert_eq!(load(&w.lanes[0], 0.0, 8, 4), [None; 4]);
+        assert!(load(&w.lanes[0], 5.0, 8, 0).is_empty());
         assert!(find_stalls(&[], &[], 0.0, 0.0, 5).is_empty());
     }
 
@@ -824,6 +949,63 @@ mod tests {
     }
 
     #[test]
+    fn load_is_high_where_a_process_worked() {
+        // Works from 10 to 40, sleeps until 70, then works at half speed until 90.
+        let p = sampled(
+            span(1, None, "x", 10.0, 90.0),
+            40.0,
+            &[(40.0, 30.0), (70.0, 30.0), (80.0, 35.0)],
+        );
+        let lane = waterfall(&trace_of(vec![p], 100.0), true, 0).lanes.remove(0);
+        let want = [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+        let got = load(&lane, 100.0, 8, 10);
+        assert_eq!((got[0], got[9]), (None, None));
+        for (got, want) in got[1..9].iter().zip(&want[1..]) {
+            assert!((got.unwrap() - want).abs() < 1e-6, "{got:?} instead of {want}");
+        }
+        // The first and the last slice are only half covered.
+        let coarse: Vec<f32> = load(&lane, 100.0, 8, 5).into_iter().flatten().collect();
+        assert_eq!(coarse, [0.5, 1.0, 0.0, 0.25, 0.25]);
+    }
+
+    #[test]
+    fn load_is_relative_to_the_cores_a_lane_can_use() {
+        let busy = |id, start, end| sampled(span(id, Some(1), "cc", start, end), end - start, &[]);
+        let all = vec![
+            idle(span(1, None, "make", 0.0, 100.0)),
+            busy(2, 0.0, 50.0),
+            busy(3, 0.0, 50.0),
+            busy(4, 0.0, 50.0),
+            busy(5, 0.0, 25.0),
+            // Starts when another one ends, so there are never more than four.
+            busy(6, 25.0, 100.0),
+        ];
+        let lane = waterfall(&trace_of(all, 100.0), true, 0).lanes.remove(1);
+        assert_eq!((lane.count, lane.most_at_once), (5, 4));
+        let on = |cpus| load(&lane, 100.0, cpus, 4);
+        assert_eq!(on(8), [Some(1.0), Some(1.0), Some(0.25), Some(0.25)]);
+        assert_eq!(on(2), [Some(1.0), Some(1.0), Some(0.5), Some(0.5)]);
+        assert_eq!(on(0), [Some(1.0); 4]);
+    }
+
+    #[test]
+    fn load_of_threads_and_very_short_processes() {
+        let one = |p: ProcessSpan| waterfall(&trace_of(vec![p], 100.0), true, 0).lanes.remove(0);
+        let threads = one(sampled(span(1, None, "x", 0.0, 50.0), 400.0, &[]));
+        assert_eq!(load(&threads, 100.0, 8, 2), [Some(1.0), None]);
+        let blip = one(sampled(span(1, None, "x", 75.0, 75.0), 5.0, &[]));
+        assert_eq!(blip.most_at_once, 1);
+        assert_eq!(load(&blip, 100.0, 8, 4), [None, None, None, Some(0.2)]);
+    }
+
+    #[test]
+    fn overlaps_are_counted() {
+        assert_eq!(most_at_once(&[]), 1);
+        assert_eq!(most_at_once(&[(0.0, 1.0), (1.0, 2.0), (1.0, 1.0)]), 1);
+        assert_eq!(most_at_once(&[(0.0, 5.0), (1.0, 2.0), (1.5, 9.0), (4.0, 4.5)]), 3);
+    }
+
+    #[test]
     fn finds_the_stalls_of_a_build() {
         let t = build_trace();
         let stalls = find_stalls(&t.lines, &t.processes, t.wall_ms, 500.0, 3);
@@ -832,8 +1014,8 @@ mod tests {
 
         let s = &stalls[0];
         assert!(close(s.duration_ms, 3_590.0) && close(s.start_ms, 8_390.0));
-        assert_eq!(s.after_line, "Compiling app v0.1.0 (/work/app)");
-        assert_eq!(s.before_line, "Finished `dev` profile in 11.98s");
+        assert_eq!(s.previous_line.as_deref(), Some("Compiling app v0.1.0 (/work/app)"));
+        assert_eq!(s.next_line.as_deref(), Some("Finished `dev` profile in 11.98s"));
         // Three compilers from before the stall ended during it.
         assert_eq!(names(s), [("rustc", 4), ("ld", 1)]);
         assert_eq!(s.active_processes[0].detail.as_deref(), Some("app"));
@@ -851,13 +1033,13 @@ mod tests {
             [line(900.0, 900.0, ""), line(1_000.0, 100.0, "  hello "), line(1_001.0, 1.0, " ")];
         let stalls = find_stalls(&lines, &[], 3_000.0, 500.0, 10);
         assert_eq!(stalls.len(), 2);
-        assert_eq!((&*stalls[0].after_line, &*stalls[0].before_line), ("hello", "(exit)"));
+        let around = |s: &StallEvent| (s.previous_line.clone(), s.next_line.clone());
+        assert_eq!(around(&stalls[0]), (Some("hello".into()), None));
         assert!(close(stalls[0].duration_ms, 1_999.0));
-        assert_eq!((&*stalls[1].after_line, &*stalls[1].before_line), ("(start)", "hello"));
+        assert_eq!(around(&stalls[1]), (None, Some("hello".into())));
         assert!(stalls[0].active_processes.is_empty());
 
-        let silent = silent_run(&[], 10.0);
-        assert_eq!((&*silent.after_line, &*silent.before_line), ("(start)", "(exit)"));
+        assert_eq!(around(&silent_run(&[], 10.0)), (None, None));
     }
 
     #[test]
@@ -884,20 +1066,48 @@ mod tests {
     #[test]
     fn waiting_parents_are_left_out() {
         let all = [
-            span(1, None, "npm", 0.0, 1_000.0),
-            span(2, Some(1), "cmd", 10.0, 1_000.0),
+            idle(span(1, None, "npm", 0.0, 1_000.0)),
+            idle(span(2, Some(1), "cmd", 10.0, 1_000.0)),
             span(3, Some(2), "node", 20.0, 995.0),
         ];
         assert_eq!(names(&silent_run(&all, 1_000.0)), [("node", 1)]);
         // Here the child explains only half of the time.
-        let all = [span(1, None, "npm", 0.0, 1_000.0), span(2, Some(1), "node", 0.0, 500.0)];
+        let all = [idle(span(1, None, "npm", 0.0, 1_000.0)), span(2, Some(1), "node", 0.0, 500.0)];
         assert_eq!(names(&silent_run(&all, 1_000.0)), [("npm", 1), ("node", 1)]);
+    }
+
+    #[test]
+    fn a_parent_that_works_itself_is_named() {
+        let with_parent_cpu = |cpu_ms: f64| {
+            let all = [
+                sampled(span(1, None, "main", 0.0, 1_000.0), cpu_ms, &[]),
+                sampled(span(2, Some(1), "child", 50.0, 1_000.0), 200.0, &[]),
+            ];
+            silent_run(&all, 1_000.0)
+        };
+        assert_eq!(names(&with_parent_cpu(1_000.0)), [("main", 1), ("child", 1)]);
+        assert_eq!(names(&with_parent_cpu(210.0)), [("main", 1), ("child", 1)]);
+        assert_eq!(names(&with_parent_cpu(190.0)), [("child", 1)]);
+    }
+
+    #[test]
+    fn only_work_during_the_wait_counts() {
+        // The parent works for 500 ms and then waits for its child.
+        let all = [
+            sampled(span(1, None, "main", 0.0, 1_000.0), 500.0, &[(500.0, 500.0)]),
+            sampled(span(2, Some(1), "child", 0.0, 1_000.0), 300.0, &[]),
+        ];
+        let lines = [line(500.0, 500.0, "computed"), line(1_000.0, 500.0, "done")];
+        let mut stalls = find_stalls(&lines, &all, 1_000.0, 500.0, 5);
+        stalls.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms));
+        assert_eq!(names(&stalls[0]), [("main", 1), ("child", 1)]);
+        assert_eq!(names(&stalls[1]), [("child", 1)]);
     }
 
     #[test]
     fn a_loop_of_short_children_is_named() {
         let run = |busy: f64| {
-            let mut all = vec![span(1, None, "sh", 0.0, 1_000.0)];
+            let mut all = vec![idle(span(1, None, "sh", 0.0, 1_000.0))];
             all.extend((0..50).map(|i| {
                 let start = i as f64 * 20.0;
                 span(i + 2, Some(1), "sleep", start, start + busy)
@@ -913,27 +1123,25 @@ mod tests {
 
     #[test]
     fn similar_overlaps_are_ordered_by_cpu() {
-        let mut all = vec![
-            span(1, None, "sh", 0.0, 1_000.0),
-            span(2, Some(1), "watcher", 0.0, 1_000.0),
+        let all = vec![
+            idle(span(1, None, "sh", 0.0, 1_000.0)),
+            idle(span(2, Some(1), "watcher", 0.0, 1_000.0)),
             span(3, Some(1), "worker", 0.0, 970.0),
             span(4, Some(1), "short", 0.0, 500.0),
         ];
-        all[1].cpu_user_ms = 1.0;
-        all[1].cpu_kernel_ms = 0.0;
         let s = silent_run(&all, 1_000.0);
         assert_eq!(names(&s), [("worker", 1), ("watcher", 1), ("short", 1)]);
     }
 
     #[test]
     fn contributors_are_limited_and_notable() {
-        let mut all = vec![span(1, None, "sh", 0.0, 1_000.0)];
+        let mut all = vec![idle(span(1, None, "sh", 0.0, 1_000.0))];
         all.extend((0..8).map(|i| span(i + 2, Some(1), &format!("t{i}"), 0.0, 1_000.0)));
         all.push(span(20, Some(1), "blip", 0.0, 2.0));
         assert_eq!(silent_run(&all, 1_000.0).active_processes.len(), 4);
 
         let all = [
-            span(1, None, "sh", 0.0, 1_000.0),
+            idle(span(1, None, "sh", 0.0, 1_000.0)),
             span(2, Some(1), "node", 0.0, 990.0),
             span(3, Some(1), "blip", 0.0, 2.0),
         ];
@@ -954,24 +1162,73 @@ mod tests {
 
     #[test]
     fn an_idle_service_does_not_hide_its_busy_parent() {
-        let mut all =
-            vec![span(1, None, "node", 0.0, 1_000.0), span(2, Some(1), "esbuild", 50.0, 1_000.0)];
-        all[1].cpu_user_ms = 20.0;
-        all[1].cpu_kernel_ms = 5.0;
-        assert_eq!(names(&silent_run(&all, 1_000.0)), [("node", 1), ("esbuild", 1)]);
+        // The parent works for most of its life, but sleeps during the last 300 ms.
+        let waiting_for = |parent_cpu: f64, service_cpu: f64| {
+            let all = [
+                sampled(span(1, None, "node", 0.0, 1_000.0), parent_cpu, &[(700.0, parent_cpu)]),
+                sampled(span(2, Some(1), "esbuild", 50.0, 1_000.0), service_cpu, &[]),
+            ];
+            let s = find_stalls(&[line(700.0, 1.0, "x")], &all, 1_000.0, 300.0, 1).remove(0);
+            s.active_processes.iter().any(|p| p.name == "node")
+        };
+        assert!(waiting_for(700.0, 25.0) && waiting_for(700.0, 69.0));
+        // This child does more than a service would.
+        assert!(!waiting_for(700.0, 71.0));
         // An idle parent does wait for its idle child.
-        all[0].cpu_user_ms = 30.0;
-        all[0].cpu_kernel_ms = 0.0;
-        assert_eq!(names(&silent_run(&all, 1_000.0)), [("esbuild", 1)]);
+        assert!(!waiting_for(30.0, 1.0));
     }
 
     #[test]
-    fn cpu_is_spread_over_the_lifetime() {
-        let mut p = span(1, None, "x", 0.0, 1_000.0);
-        p.cpu_user_ms = 400.0;
-        p.cpu_kernel_ms = 100.0;
+    fn cpu_of_a_wait_follows_the_samples() {
+        // Four seconds of work, then a sleep.
+        let p = sampled(
+            span(1, None, "x", 100.0, 9_000.0),
+            4_000.0,
+            &[(4_100.0, 3_990.0), (8_000.0, 3_995.0)],
+        );
+        let lines = [line(4_100.0, 4_100.0, "computed"), line(8_000.0, 3_900.0, "slept")];
+        let stalls = find_stalls(&lines, &[p], 9_000.0, 3_000.0, 5);
+        let cpu: Vec<f64> = stalls.iter().map(|s| s.cpu_ms).collect();
+        assert!(close(cpu[0], 3_990.0) && close(cpu[1], 5.0), "{cpu:?}");
+        assert_eq!(stall_hint(&stalls[0]), StallHint::CpuBound);
+        assert_eq!(stall_hint(&stalls[1]), StallHint::Waiting);
+        for s in &stalls {
+            assert!(close(s.active_processes[0].cpu_ms, s.cpu_ms));
+        }
+    }
+
+    #[test]
+    fn without_samples_cpu_time_grows_evenly() {
+        let p = sampled(span(1, None, "x", 0.0, 1_000.0), 500.0, &[]);
         let s = find_stalls(&[line(200.0, 200.0, "a")], &[p], 1_000.0, 500.0, 1).remove(0);
         assert!(close(s.cpu_ms, 400.0) && close(s.active_processes[0].cpu_ms, 400.0));
+    }
+
+    #[test]
+    fn a_process_without_duration_counts_once() {
+        let all = [sampled(span(1, None, "x", 500.0, 500.0), 15.0, &[])];
+        let stalls = find_stalls(&[line(500.0, 500.0, "a")], &all, 1_000.0, 500.0, 5);
+        assert_eq!(stalls.len(), 2);
+        assert!(close(stalls.iter().map(|s| s.cpu_ms).sum(), 15.0));
+    }
+
+    #[test]
+    fn curves_ascend_whatever_the_samples_are() {
+        let odd = [
+            (5.0, 1.0),
+            (20.0, 30.0),
+            (20.0, 40.0),
+            (f64::NAN, 50.0),
+            (30.0, f64::NAN),
+            (30.0, 20.0),
+            (40.0, 1e9),
+            (100.1, 70.0),
+        ];
+        let all = [sampled(span(1, None, "x", 10.0, 100.0), 60.0, &odd)];
+        let curve = Tree::new(&all, 100.0).cpu_curve(0);
+        assert_eq!(curve, [(10.0, 0.0), (20.0, 30.0), (40.0, 60.0), (100.0, 60.0)]);
+        let at = [0.0, 10.0, 15.0, 20.0, 30.0, 99.0, 200.0].map(|ms| value_at(&curve, ms));
+        assert_eq!(at, [0.0, 0.0, 15.0, 30.0, 45.0, 60.0, 60.0]);
     }
 
     #[test]
@@ -1008,6 +1265,12 @@ mod tests {
                     let d = density(l, t.wall_ms, 37);
                     assert!(d.iter().all(|v| (0.0..=1.0).contains(v)), "seed {seed}");
                     assert!(t.wall_ms == 0.0 || d.contains(&1.0), "seed {seed}");
+                    let work = load(l, t.wall_ms, t.cpus, 37);
+                    assert!(work.iter().flatten().all(|v| (0.0..=1.0).contains(v)), "seed {seed}");
+                    let ran = work.iter().map(Option::is_some);
+                    assert!(ran.eq(d.iter().map(|v| *v > 0.0)), "seed {seed}");
+                    let cpu: f64 = l.cpu_pieces.iter().map(|p| p.cpu_ms).sum();
+                    assert!((cpu - l.cpu_ms).abs() <= 1e-6 * l.cpu_ms, "seed {seed}");
                 }
             }
 
@@ -1017,7 +1280,8 @@ mod tests {
             for s in &stalls {
                 assert!(0.0 <= s.start_ms && s.end_ms <= t.wall_ms, "seed {seed}");
                 assert!(close(s.duration_ms, s.end_ms - s.start_ms) && s.cpu_ms >= 0.0);
-                assert!(!s.after_line.trim().is_empty() && !s.before_line.trim().is_empty());
+                let lines = [&s.previous_line, &s.next_line];
+                assert!(lines.into_iter().flatten().all(|l| !l.trim().is_empty()));
                 let running =
                     t.processes.iter().any(|p| p.start_ms.max(s.start_ms) < p.end_ms.min(s.end_ms));
                 assert!(!running || !s.active_processes.is_empty(), "seed {seed}");
@@ -1044,6 +1308,6 @@ mod tests {
         assert!(close(stalls[0].duration_ms, 500.0));
         let w = waterfall(&trace_of(all, 50_500.0), true, 40);
         assert!(w.lanes.len() <= 40);
-        assert!(w.lanes.iter().all(|l| density(l, 50_500.0, 300).len() == 300));
+        assert!(w.lanes.iter().all(|l| load(l, 50_500.0, 8, 300).len() == 300));
     }
 }

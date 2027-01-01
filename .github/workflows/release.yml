@@ -196,3 +196,11 @@ jobs:
             --notes-file release-notes.md \
             "${options[@]}" \
             dist/*
+
+  # The release is out by now. This shows if it cannot be installed.
+  install:
+    name: Install the release
+    needs: publish
+    uses: ./.github/workflows/install.yml
+    with:
+      version: ${{ github.ref_name }}

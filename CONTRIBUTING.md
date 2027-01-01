@@ -76,6 +76,7 @@ For maintainers:
 
 The release workflow compares the tag with `Cargo.toml`, runs the tests, builds the archives
 for all four targets, writes `SHA256SUMS.txt`, attests the build and creates the GitHub
-release. Nothing is published unless all of that succeeds. Tags with a suffix, such as
+release. Nothing is published unless all of that succeeds. In the end it runs both install scripts
+on fresh machines (`install.yml`, which can also be started by hand). Tags with a suffix, such as
 `v0.2.0-rc.1`, become prereleases, which the install scripts ignore unless
 `LAGTREE_VERSION` asks for one.

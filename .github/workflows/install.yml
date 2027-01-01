@@ -1,0 +1,81 @@
+name: Install scripts
+
+# Installs the published release the way the README says and measures a command with it.
+on:
+  workflow_dispatch:
+  # After a release, called by release.yml.
+  workflow_call:
+    inputs:
+      version:
+        description: Version to install instead of the latest one
+        type: string
+        default: ""
+  push:
+    branches: [main]
+    paths: [install.sh, install.ps1, .github/workflows/install.yml]
+
+permissions:
+  contents: read
+
+env:
+  LAGTREE_VERSION: ${{ inputs.version }}
+
+jobs:
+  unix:
+    name: install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install
+        run: |
+          sh < install.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Measure a command
+        run: |
+          set -euo pipefail
+          lagtree --version
+          lagtree --md "$GITHUB_STEP_SUMMARY" -o trace.json -- sh -c 'echo start; sleep 1; echo end'
+          lagtree replay trace.json | grep -F 'between "start" and "end"'
+
+  windows:
+    name: install.ps1 (${{ matrix.shell }})
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # lagtree has to be found right away, and by programs that start later.
+      - name: Install
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          lagtree --version
+          $directory = Join-Path $env:LOCALAPPDATA 'Programs\lagtree'
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($userPath -split ';' -notcontains $directory) { throw "$directory is not in the user PATH" }
+          Add-Content -Path $env:GITHUB_PATH -Value $directory
+
+      - name: Measure a command
+        run: |
+          lagtree --md $env:GITHUB_STEP_SUMMARY -o trace.json -- powershell -NoProfile -Command "'start'; Start-Sleep 1; 'end'"
+          if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
+          $report = lagtree replay trace.json | Out-String
+          $report
+          if (-not $report.Contains('between "start" and "end"')) { throw 'The wait is missing in the report' }

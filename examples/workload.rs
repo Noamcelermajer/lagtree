@@ -21,14 +21,25 @@ fn main() -> ExitCode {
             wait(vec![child(&["sleep", ms])]);
             println!("after the wait");
         }
-        ["sleep", ms] => std::thread::sleep(Duration::from_millis(number(ms))),
-        ["burn", ms] => {
+        ["sleep", ms] => sleep(number(ms)),
+        ["burn", ms] => burn(number(ms)),
+        // Hard work, then a wait that needs no CPU time, in the same process.
+        ["burn-sleep", burn_ms, sleep_ms] => {
+            burn(number(burn_ms));
+            println!("work done");
+            sleep(number(sleep_ms));
+            println!("sleep done");
+        }
+        // Prints until nobody listens any more, but not forever if that never happens.
+        ["endless", ms] => {
             let end = Instant::now() + Duration::from_millis(number(ms));
-            let mut x = 1u64;
             while Instant::now() < end {
-                x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+                if writeln!(io::stdout(), "more").is_err() {
+                    return ExitCode::from(3);
+                }
             }
         }
+        ["mkdir", dir] => std::fs::create_dir(dir).expect("create directory"),
         // Many children at once.
         ["burst", n, ms] => {
             wait((0..number(n)).map(|_| child(&["sleep", ms])).collect());
@@ -36,7 +47,7 @@ fn main() -> ExitCode {
         }
         // Processes nested `depth` levels deep.
         ["chain", depth, ms] => match number(depth) {
-            0 => std::thread::sleep(Duration::from_millis(number(ms))),
+            0 => sleep(number(ms)),
             d => wait(vec![child(&["chain", &(d - 1).to_string(), ms])]),
         },
         ["progress"] => {
@@ -44,7 +55,7 @@ fn main() -> ExitCode {
             for p in (0..=100).step_by(20) {
                 let _ = write!(out, "\rdownloading {p}%");
                 let _ = out.flush();
-                std::thread::sleep(Duration::from_millis(20));
+                sleep(20);
             }
             println!("\n\x1b[32mgreen\x1b[0m line");
         }
@@ -52,7 +63,7 @@ fn main() -> ExitCode {
             println!("before tui");
             print!("\x1b[?1049h\x1b[2J\x1b[Hfull screen content");
             let _ = io::stdout().flush();
-            std::thread::sleep(Duration::from_millis(100));
+            sleep(100);
             print!("\x1b[?1049l");
             println!("after tui");
         }
@@ -65,6 +76,8 @@ fn main() -> ExitCode {
         ["leave-behind", ms] => {
             drop(child(&["sleep", ms]));
             println!("parent done");
+            // On macOS, a child can only be found while its parent is alive.
+            sleep(100);
         }
         ["args", rest @ ..] => {
             for a in rest {
@@ -85,6 +98,18 @@ fn main() -> ExitCode {
 
 fn number(s: &str) -> u64 {
     s.parse().unwrap_or_else(|_| panic!("not a number: {s}"))
+}
+
+fn sleep(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+fn burn(ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    let mut x = 1u64;
+    while Instant::now() < end {
+        x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+    }
 }
 
 fn child(args: &[&str]) -> Child {

@@ -24,9 +24,13 @@ const EXAMPLES: &str = "\
 Examples:
   lagtree -- npm run build            Run a build and see where the time goes
   lagtree --runs 5 -- cargo check     Report the median of five runs
-  lagtree --md -- make > timing.md    Write a Markdown report
+  lagtree --md timing.md -- make      Write a Markdown report
   lagtree last --svg build.svg        Export the last run
   lagtree diff                        Compare the last run with the one before it
+
+Reports go to stderr, below the command's output. If --md, --svg or --json write to
+stdout instead, the command's output moves to stderr, and the usual report is only added
+there if stderr is a terminal.
 
 The exit status is that of the command. lagtree's own failures are 127 (command not
 found), 126 (command cannot be executed), 125 (other errors) and 2 (wrong usage).";
@@ -103,16 +107,8 @@ struct RunArgs {
     #[arg(long, value_name = "MS", value_parser = milliseconds, allow_negative_numbers = true)]
     red_threshold: Option<f64>,
 
-    /// Write the trace as JSON, for `lagtree replay` and `lagtree diff`
-    #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
-
     #[command(flatten)]
-    exports: ExportArgs,
-    #[command(flatten)]
-    view: ViewArgs,
-    #[command(flatten)]
-    lanes: LaneArgs,
+    report: ReportArgs,
 
     /// The command to run, with its arguments
     #[arg(last = true, value_name = "CMD")]
@@ -156,8 +152,13 @@ struct LaneArgs {
     no_collapse: bool,
 }
 
+/// Options for the report about one run.
 #[derive(Debug, Args)]
 struct ReportArgs {
+    /// Write the trace as JSON, for `lagtree replay` and `lagtree diff`
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+
     #[command(flatten)]
     exports: ExportArgs,
     #[command(flatten)]
@@ -262,12 +263,11 @@ pub fn parse(args: Vec<OsString>) -> Result<Request, clap::Error> {
         Some(_) if words[0].starts_with('-') => return Err(options_first(&words)),
         Some(Action::Run(run)) => (run, true),
         Some(Action::Last(args)) => {
-            let output = output_request(args.exports, None, args.view, !args.lanes.no_collapse)?;
+            let output = report_request(args)?;
             return Ok(Request::Show { reference: "last".to_string(), output });
         }
         Some(Action::Replay(args)) => {
-            let ReportArgs { exports, view, lanes } = args.report;
-            let output = output_request(exports, None, view, !lanes.no_collapse)?;
+            let output = report_request(args.report)?;
             return Ok(Request::Show { reference: args.trace, output });
         }
         Some(Action::List(args)) => {
@@ -295,7 +295,6 @@ fn run_request(args: RunArgs) -> Result<RunRequest, clap::Error> {
         (_, true) => Some(IoMode::Pty),
         _ => None,
     };
-    let collapse = !args.lanes.no_collapse;
     Ok(RunRequest {
         command: args.command,
         mode,
@@ -305,8 +304,12 @@ fn run_request(args: RunArgs) -> Result<RunRequest, clap::Error> {
         warmup: args.warmup as usize,
         amber_ms,
         red_ms,
-        output: output_request(args.exports, args.output, args.view, collapse)?,
+        output: report_request(args.report)?,
     })
+}
+
+fn report_request(args: ReportArgs) -> Result<OutputRequest, clap::Error> {
+    output_request(args.exports, args.output, args.view, !args.lanes.no_collapse)
 }
 
 fn output_request(
@@ -459,10 +462,13 @@ fn missing_command(words: &[String], explicit: bool) -> clap::Error {
 
 /// `lagtree diff --md last~1 last` would write a report to a file called `last~1`.
 fn swallowed_run(words: &[String]) -> Option<clap::Error> {
-    let (option, value) =
-        words.windows(2).map(|w| (&w[0], &w[1])).take_while(|(option, _)| *option != "--").find(
-            |(option, value)| matches!(option.as_str(), "--md" | "--svg") && names_a_run(value),
-        )?;
+    let (option, value) = words
+        .windows(2)
+        .map(|w| (&w[0], &w[1]))
+        .take_while(|(option, _)| *option != "--")
+        .find(|(option, value)| {
+            matches!(option.as_str(), "--md" | "--svg" | "-o" | "--output") && names_a_run(value)
+        })?;
     Some(clap::Error::raw(
         ErrorKind::ArgumentConflict,
         format!(
@@ -746,6 +752,17 @@ mod tests {
     }
 
     #[test]
+    fn saved_runs_can_be_written_to_a_file() {
+        let file = exports(&[(Format::Json, Target::File("a.json".into()))]);
+        for line in ["last -o a.json", "replay 3f9a --output a.json", "replay b.json -o a.json"] {
+            assert_eq!(output(line).exports, file, "{line}");
+        }
+        assert_eq!(output("last -o -").exports, output("last --json").exports);
+        assert!(error("last -o a --md a").contains("overwrite a"));
+        assert!(error("diff -o a.json").contains("'-o'"));
+    }
+
+    #[test]
     fn exports_do_not_swallow_runs() {
         for line in [
             "diff --md last~1 last",
@@ -753,6 +770,7 @@ mod tests {
             "diff last~1 --md last",
             "diff --md 3f9a",
             "replay --md trace.json",
+            "replay -o trace.json",
         ] {
             assert!(error(line).contains("Put runs in front of the options"), "{line}");
         }

@@ -3,9 +3,10 @@
 //! After [`parse`] the rest of the program can rely on finite, non-negative times within
 //! plausible bounds, a process forest without cycles, and text without terminal escapes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Deserialize;
 
 use crate::model::{ProcessSpan, StallEvent, TimedLine, Trace, TRACE_SCHEMA_VERSION};
@@ -27,6 +28,9 @@ const MAX_BYTES: u64 = 1 << 60;
 const MAX_DEPTH: u32 = 256;
 /// Characters of a name or a line of output. Our own are shorter.
 const MAX_TEXT: usize = 1_000;
+/// More than any system passes to a program.
+const MAX_ARGUMENTS: usize = 1_000_000;
+const MAX_WARNINGS: usize = 1_000;
 
 /// Parse a complete trace. The error is a reason that fits into one line.
 pub fn parse(json: &[u8]) -> Result<Trace, String> {
@@ -37,6 +41,7 @@ pub fn parse(json: &[u8]) -> Result<Trace, String> {
 
 /// Parse selected fields of a trace without checking them.
 pub fn parse_as<T: DeserializeOwned>(json: &[u8]) -> Result<T, String> {
+    let json = &*decode(json);
     #[derive(Deserialize)]
     struct Header {
         schema_version: u32,
@@ -61,16 +66,56 @@ pub fn parse_as<T: DeserializeOwned>(json: &[u8]) -> Result<T, String> {
     })?;
     match header.schema_version {
         0 => Err("this is not a lagtree trace".to_string()),
-        1..=TRACE_SCHEMA_VERSION => serde_json::from_slice(json).map_err(|e| {
-            // Messages can quote values from the file.
-            let reason = printable(&e.to_string(), 160);
-            format!("this is not a valid lagtree trace: {reason}")
-        }),
+        1..=TRACE_SCHEMA_VERSION => {
+            check_counts(json)?;
+            parse_fields(json)
+        }
         newer => Err(format!(
             "it was written by a newer lagtree (format {newer}, this version reads up to \
              {TRACE_SCHEMA_VERSION})"
         )),
     }
+}
+
+fn parse_fields<T: DeserializeOwned>(json: &[u8]) -> Result<T, String> {
+    // Messages can quote values from the file.
+    serde_json::from_slice(json).or_else(|e| invalid(&printable(&e.to_string(), 160)))
+}
+
+fn invalid<T>(what: &str) -> Result<T, String> {
+    Err(format!("this is not a valid lagtree trace: {what}"))
+}
+
+/// JSON as UTF-8 without a byte order mark. Windows PowerShell 5.1 writes UTF-16 when
+/// output is redirected with `>`, and some editors add a mark to UTF-8.
+fn decode(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units = rest.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+        let text = char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+        Cow::Owned(text.collect::<String>().into_bytes())
+    };
+    match bytes {
+        [0xef, 0xbb, 0xbf, rest @ ..] => Cow::Borrowed(rest),
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => Cow::Borrowed(bytes),
+    }
+}
+
+/// Refuse millions of strings before they are read: an empty one takes three bytes in
+/// the file, but many times more in memory. `IgnoredAny` takes none.
+fn check_counts(json: &[u8]) -> Result<(), String> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Counts {
+        command: Vec<IgnoredAny>,
+        warnings: Vec<IgnoredAny>,
+    }
+    let counts: Counts = parse_fields(json)?;
+    if counts.command.len() > MAX_ARGUMENTS || counts.warnings.len() > MAX_WARNINGS {
+        return invalid("implausibly many entries");
+    }
+    Ok(())
 }
 
 /// `text` without control characters, cut after `max` characters.
@@ -79,7 +124,6 @@ fn printable(text: &str, max: usize) -> String {
 }
 
 fn check(t: &mut Trace) -> Result<(), String> {
-    let invalid = |what: &str| Err(format!("this is not a valid lagtree trace: {what}"));
     if !time::is_run_id(&t.id) {
         return invalid("bad run id");
     }
@@ -132,7 +176,7 @@ fn clamp_ms(ms: &mut f64) {
 }
 
 /// Replace control characters except newlines and tabs, and limit the length.
-fn clean(text: &mut String, max_chars: usize) {
+pub fn clean(text: &mut String, max_chars: usize) {
     let unwanted = |c: char| c.is_control() && c != '\n' && c != '\t';
     if text.contains(unwanted) {
         *text = text.replace(unwanted, "\u{fffd}");
@@ -237,26 +281,10 @@ fn check_multi_run(t: &mut Trace) {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
     use crate::model::MultiRunStats;
     use crate::testdata::{build_trace, line, span};
-
-    /// A trace without fractions, whose numbers survive JSON bit by bit. Others may
-    /// differ in the last digit.
-    pub fn whole_trace() -> Trace {
-        let mut trace = build_trace();
-        for p in &mut trace.processes {
-            p.cpu_user_ms = p.cpu_user_ms.round();
-            p.cpu_kernel_ms = p.cpu_kernel_ms.round();
-        }
-        for c in trace.stalls.iter_mut().flat_map(|s| &mut s.active_processes) {
-            c.overlap_ms = c.overlap_ms.round();
-            c.cpu_ms = c.cpu_ms.round();
-        }
-        trace.total_cpu_ms = trace.total_cpu_ms.round();
-        trace
-    }
 
     fn json(trace: &Trace) -> Vec<u8> {
         serde_json::to_vec(trace).unwrap()
@@ -272,7 +300,7 @@ pub mod tests {
 
     #[test]
     fn a_good_trace_is_unchanged() {
-        let mut trace = whole_trace();
+        let mut trace = build_trace();
         trace.command = vec!["sh".into(), "-c".into(), "echo שלום\n\tsleep 1".into()];
         trace.multi_run = Some(MultiRunStats {
             runs: 2,
@@ -295,7 +323,21 @@ pub mod tests {
         }
         assert!(error(b"{\"schema_version\": nope}").contains("line 1 column"));
         assert!(error(&[good.as_slice(), b"}"].concat()).contains("no valid JSON"));
-        assert!(error(b"\xff\xfe\x00").contains("damaged"));
+        assert!(error(b"\xff\xfe{\x00\x00").contains("damaged"));
+        assert_eq!(error(b"\xef\xbb\xbf"), "the file is empty");
+    }
+
+    #[test]
+    fn byte_order_marks_are_understood() {
+        let mut trace = build_trace();
+        trace.lines[0].text = "héllo שלום 👩".into();
+        let text = String::from_utf8(json(&trace)).unwrap();
+        let utf16 = |bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            format!("\u{feff}{text}\r\n").encode_utf16().flat_map(bytes).collect()
+        };
+        assert_eq!(parse(format!("\u{feff}{text}").as_bytes()).unwrap(), trace);
+        assert_eq!(parse(&utf16(u16::to_le_bytes)).unwrap(), trace);
+        assert_eq!(parse(&utf16(u16::to_be_bytes)).unwrap(), trace);
     }
 
     #[test]
@@ -402,6 +444,18 @@ pub mod tests {
         let mut command = build_trace();
         command.command.clear();
         assert!(error(&json(&command)).contains("no command"));
+    }
+
+    #[test]
+    fn millions_of_strings_are_not_read() {
+        let mut warnings = build_trace();
+        warnings.warnings = vec![String::new(); MAX_WARNINGS];
+        assert!(parse(&json(&warnings)).is_ok());
+        warnings.warnings.push(String::new());
+        assert!(error(&json(&warnings)).contains("implausibly many"));
+        let mut command = build_trace();
+        command.command = vec![String::new(); MAX_ARGUMENTS + 1];
+        assert!(error(&json(&command)).contains("implausibly many"));
     }
 
     #[test]

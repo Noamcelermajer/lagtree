@@ -13,7 +13,8 @@ categories = ["command-line-utilities", "development-tools::profiling"]
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Without the feature, numbers can change in the last digit when a trace is read and written.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 unicode-width = "0.2"
 vt100 = "0.18"
 directories = "6.0"

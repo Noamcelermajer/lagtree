@@ -38,4 +38,4 @@ lagtree -- ...
 **Anything else**
 
 Does it also happen with `--pipe`? If a report is wrong, a trace file helps, once private
-data is removed: `lagtree --output trace.json -- ...`
+data is removed: `lagtree last --output trace.json` writes the one of the last run.

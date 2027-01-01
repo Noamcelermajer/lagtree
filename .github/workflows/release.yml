@@ -95,9 +95,10 @@ jobs:
           rustup default stable
 
       # The arm64 job runs the same tests natively, so they are not repeated in emulation.
+      # With --all-targets, cargo would not build the example program that the tests run.
       - name: Test
         if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test --all-targets --locked --target "$TARGET"
+        run: cargo test --locked --target "$TARGET"
 
       - name: Build
         run: cargo build --release --locked --target "$TARGET"

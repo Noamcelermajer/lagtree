@@ -19,7 +19,7 @@ pub use file::{check_writable, write as write_file, Access};
 /// Runs kept in the cache.
 pub const KEEP_RUNS: usize = 50;
 /// Larger files are not read into memory.
-const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_FILE_MB: u64 = 256;
 const STALE_TEMP_FILE: Duration = Duration::from_secs(60 * 60);
 /// Ids listed in the message about an ambiguous reference.
 const MAX_MATCHES_SHOWN: usize = 5;
@@ -52,9 +52,10 @@ struct Entry {
 }
 
 impl Entry {
-    /// Ids only count seconds. Runs of the same second are ordered by when they were saved.
-    fn age_key(&self) -> (&str, SystemTime, &str) {
-        (&self.id[..15], self.modified, &self.id)
+    /// By the time of saving, not by the start in the id: the last run is the one whose
+    /// report was shown last, even if shorter runs started and ended in the meantime.
+    fn age_key(&self) -> (SystemTime, &str) {
+        (self.modified, &self.id)
     }
 }
 
@@ -132,7 +133,8 @@ impl Store {
     /// Errors are ignored: another lagtree may be doing the same right now.
     fn prune(&self, just_saved: &str) {
         let Ok(entries) = self.entries() else { return };
-        // Its clock may be wrong, but nobody expects a new run to vanish immediately.
+        // After the clock was set back all others look newer, but nobody expects a new run
+        // to vanish immediately.
         for entry in entries.iter().skip(KEEP_RUNS).filter(|e| e.id != just_saved) {
             let _ = fs::remove_file(&entry.path);
         }
@@ -198,7 +200,7 @@ impl Store {
     }
 
     /// Summaries of the saved runs, newest first. Files that cannot be read are errors.
-    pub fn runs(&self) -> io::Result<impl Iterator<Item = io::Result<StoredRun>>> {
+    pub fn runs(&self) -> io::Result<impl ExactSizeIterator<Item = io::Result<StoredRun>>> {
         Ok(self.entries()?.into_iter().map(|e| summarize(&e)))
     }
 }
@@ -227,8 +229,11 @@ fn summarize(entry: &Entry) -> io::Result<StoredRun> {
         runs: usize,
         median_ms: f64,
     }
-    let s: Summary = check::parse_as(&read_limited(&entry.path)?)
+    let mut s: Summary = check::parse_as(&read_limited(&entry.path)?)
         .map_err(|reason| describe(&entry.path, &reason))?;
+    for text in s.command.iter_mut().chain([&mut s.cwd, &mut s.started_at_utc]) {
+        check::clean(text, usize::MAX);
+    }
     Ok(StoredRun {
         id: entry.id.clone(),
         started_at_utc: s.started_at_utc,
@@ -267,9 +272,10 @@ fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     // The size of a pipe is unknown beforehand, so the limit applies to what was read.
     let file = File::open(path).map_err(explain)?;
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(explain)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(describe(path, "the file is larger than 512 MB"));
+    let max = MAX_FILE_MB * 1024 * 1024;
+    file.take(max + 1).read_to_end(&mut bytes).map_err(explain)?;
+    if bytes.len() as u64 > max {
+        return Err(describe(path, &format!("the file is larger than {MAX_FILE_MB} MB")));
     }
     Ok(bytes)
 }
@@ -296,13 +302,18 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 pub mod tests {
-    pub use super::check::tests::whole_trace;
     pub use super::file::tests::TestDir;
     use super::*;
     use crate::testdata::build_trace;
 
     pub fn store_in(dir: &TestDir) -> Store {
         Store { dir: dir.0.clone() }
+    }
+
+    /// Save a run as if that had been `minute` minutes after some day long ago.
+    pub fn save_at(store: &Store, trace: &Trace, minute: u64) {
+        let file = File::options().write(true).open(store.save(trace).unwrap()).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000 + minute * 60)).unwrap();
     }
 
     /// The `n`th run of a series, one minute apart.
@@ -326,7 +337,7 @@ pub mod tests {
     fn saves_and_loads() {
         let dir = TestDir::new();
         let store = Store { dir: dir.0.join("new/runs") };
-        let trace = whole_trace();
+        let trace = build_trace();
         let path = store.save(&trace).unwrap();
         assert_eq!(path, store.dir.join("20270101-120000-aaaa.json"));
         assert_eq!(store.load("last").unwrap(), trace);
@@ -354,32 +365,42 @@ pub mod tests {
         }
         fs::create_dir(dir.0.join("20000101-000000-0000.json")).unwrap();
         for n in 0..KEEP_RUNS as u64 + 3 {
-            store.save(&numbered(n)).unwrap();
+            save_at(&store, &numbered(n), n);
         }
         let left = ids(&store);
         assert_eq!(left.len(), KEEP_RUNS);
         assert_eq!(left.first(), Some(&numbered(KEEP_RUNS as u64 + 2).id));
         assert_eq!(left.last(), Some(&numbered(3).id));
         assert_eq!(dir.names().len(), KEEP_RUNS + foreign.len() + 1);
-        // A run with a wrong clock survives its own pruning.
-        let old = build_trace();
-        store.save(&old).unwrap();
-        assert!(store.load(&old.id).is_ok());
     }
 
     #[test]
-    fn runs_of_the_same_second_are_ordered_by_time_of_saving() {
+    fn a_new_run_survives_a_clock_that_was_set_back() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        for (salt, saved_after) in [("ffff", 1), ("0000", 3), ("7777", 2)] {
-            let mut trace = build_trace();
-            trace.id = format!("20270101-120000-{salt}");
-            let path = store.save(&trace).unwrap();
-            let file = File::options().write(true).open(path).unwrap();
-            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000 + saved_after)).unwrap();
+        const YEARS: u64 = 60 * 24 * 365 * 100;
+        for n in 0..KEEP_RUNS as u64 {
+            save_at(&store, &numbered(n), YEARS + n);
         }
-        let order: Vec<String> = ids(&store).iter().map(|id| id[16..].to_string()).collect();
-        assert_eq!(order, ["0000", "7777", "ffff"]);
+        let new = build_trace();
+        store.save(&new).unwrap();
+        assert!(store.load(&new.id).is_ok());
+    }
+
+    /// A long build during which another terminal, or the build itself, used lagtree.
+    #[test]
+    fn the_last_run_is_the_one_that_ended_last() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        let long = build_trace();
+        for n in 1..KEEP_RUNS as u64 {
+            save_at(&store, &numbered(n), n);
+        }
+        save_at(&store, &long, 1_000);
+        assert_eq!(store.load("last").unwrap().id, long.id);
+        save_at(&store, &numbered(900), 1_001);
+        save_at(&store, &numbered(901), 1_002);
+        assert_eq!(store.load("last~2").unwrap().id, long.id);
     }
 
     #[test]
@@ -390,8 +411,8 @@ pub mod tests {
         assert!(message(store.load("3f9a")).starts_with("no saved runs yet"));
         let (a, mut b) = (build_trace(), build_trace());
         b.id = "20270101-121500-bbbb".into();
-        store.save(&a).unwrap();
-        store.save(&b).unwrap();
+        save_at(&store, &a, 1);
+        save_at(&store, &b, 2);
         for (reference, id) in [
             ("last", &b.id),
             ("last~0", &b.id),
@@ -416,8 +437,8 @@ pub mod tests {
     fn references_to_files() {
         let dir = TestDir::new();
         let path = dir.0.join("exported.json");
-        write_trace(&path, &whole_trace()).unwrap();
-        assert_eq!(load(path.to_str().unwrap()).unwrap(), whole_trace());
+        write_trace(&path, &build_trace()).unwrap();
+        assert_eq!(load(path.to_str().unwrap()).unwrap(), build_trace());
         assert_eq!(Reference::parse("a/b").unwrap(), Reference::File(Path::new("a/b")));
         assert_eq!(Reference::parse("x.JSON").unwrap(), Reference::File(Path::new("x.JSON")));
         // Tests run next to Cargo.toml.
@@ -437,8 +458,22 @@ pub mod tests {
         let text = message(store.load("last"));
         assert!(text.contains("20270101-120000-aaaa.json: the file is damaged"), "{text}");
         store.save(&numbered(0)).unwrap();
-        let runs: Vec<_> = store.runs().unwrap().collect();
-        assert!(runs[0].is_ok() && runs[1].is_err());
+        assert_eq!(store.runs().unwrap().filter(Result::is_err).count(), 1);
+    }
+
+    #[test]
+    fn summaries_contain_no_terminal_escapes() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        let mut trace = build_trace();
+        let evil = "\x1b]0;owned\x07\u{9b}31m";
+        trace.command.push(evil.into());
+        trace.cwd = evil.into();
+        trace.started_at_utc = evil.into();
+        store.save(&trace).unwrap();
+        let run = store.runs().unwrap().next().unwrap().unwrap();
+        let text = format!("{}{}{}", run.command[2], run.cwd, run.started_at_utc);
+        assert!(text.contains("owned") && !text.contains(char::is_control), "{text:?}");
     }
 
     #[test]

@@ -14,7 +14,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same checks on Windows, Linux and macOS, plus `cargo check` with Rust 1.85.
+CI runs the same checks on Windows, Linux and macOS, plus `cargo check` with Rust 1.85 and a
+check that the files linked in the README exist. Do not add `--all-targets` to `cargo test`:
+cargo then does not rebuild `examples/workload.rs`, the program that the end-to-end tests run.
 
 Much of the code is specific to one platform. You can check the others without having them:
 

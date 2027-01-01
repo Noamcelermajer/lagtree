@@ -6,10 +6,10 @@ use std::time::SystemTime;
 
 use crate::cli::{self, OutputRequest, Request};
 use crate::diff::diff;
-use crate::export::{print, Subject};
+use crate::export::{self, print, Subject};
 use crate::model::Trace;
 use crate::platform;
-use crate::render::ReportOptions;
+use crate::render::{format, ReportOptions};
 use crate::run;
 use crate::storage::{self, Store, StoredRun};
 use crate::term::{self, Env, Terminals};
@@ -117,15 +117,18 @@ fn show(reference: &str, output: &OutputRequest) -> Result<(), Failure> {
 
 fn list_runs(limit: Option<usize>, json: bool) -> Result<(), Failure> {
     let store = Store::open_default()?;
-    let (runs, unreadable) = collect_runs(&store, limit)?;
+    let Listing { runs, unreadable, not_shown } = collect_runs(&store, limit)?;
     if json {
-        let text = serde_json::to_string_pretty(&runs).map_err(io::Error::from)?;
-        print(&text)?;
+        print(&export::json(&list::RunList::new(&runs))?)?;
     } else if !runs.is_empty() {
         let is_terminal = Terminals::detect().stdout;
         let width = is_terminal.then(|| term::report_width(is_terminal));
         let now = time::unix_seconds(SystemTime::now());
         print(&list::table(&runs, now, width, term::use_ascii(false, &term::process_env)))?;
+        if not_shown > 0 {
+            let runs = if not_shown == 1 { "run is" } else { "runs are" };
+            say(&format!("{not_shown} older {runs} not shown, --limit 0 lists everything"));
+        }
     } else if unreadable.is_empty() {
         say(NO_RUNS);
     }
@@ -137,22 +140,25 @@ fn list_runs(limit: Option<usize>, json: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Up to `limit` runs, and the errors of files that had to be skipped on the way.
-fn collect_runs(
-    store: &Store,
-    limit: Option<usize>,
-) -> io::Result<(Vec<StoredRun>, Vec<io::Error>)> {
-    let (mut runs, mut errors) = (Vec::new(), Vec::new());
-    for run in store.runs()? {
-        match run {
-            Ok(run) => runs.push(run),
-            Err(e) => errors.push(e),
-        }
-        if limit.is_some_and(|limit| runs.len() >= limit) {
-            break;
+struct Listing {
+    runs: Vec<StoredRun>,
+    /// Files that had to be skipped on the way.
+    unreadable: Vec<io::Error>,
+    /// Files beyond the limit, which were not read.
+    not_shown: usize,
+}
+
+fn collect_runs(store: &Store, limit: Option<usize>) -> io::Result<Listing> {
+    let (mut runs, mut unreadable) = (Vec::new(), Vec::new());
+    let mut saved = store.runs()?;
+    while limit.is_none_or(|limit| runs.len() < limit) {
+        match saved.next() {
+            Some(Ok(run)) => runs.push(run),
+            Some(Err(e)) => unreadable.push(e),
+            None => break,
         }
     }
-    Ok((runs, errors))
+    Ok(Listing { runs, unreadable, not_shown: saved.len() })
 }
 
 fn compare(
@@ -191,8 +197,10 @@ fn previous_run(store: &Store, last: &Trace) -> Result<Trace, Failure> {
         }
         elsewhere.push(run);
     }
-    let command = cli::shell_words(&last.command);
-    let mut message = format!("there is no earlier run of `{command}` in {}", last.cwd);
+    // Line breaks in a name must not look like further entries of the list below.
+    let one_line = format::clean_text;
+    let command = one_line(&cli::shell_words(&last.command));
+    let mut message = format!("there is no earlier run of `{command}` in {}", one_line(&last.cwd));
     if elsewhere.is_empty() {
         message.push_str(
             ".\nRun it again, or name two runs from lagtree list: lagtree diff <BEFORE> <AFTER>",
@@ -200,7 +208,7 @@ fn previous_run(store: &Store, last: &Trace) -> Result<Trace, Failure> {
     } else {
         message.push_str(", only in other directories:\n");
         for run in elsewhere.iter().take(MAX_ALTERNATIVES) {
-            message.push_str(&format!("  {}  {}\n", run.id, run.cwd));
+            message.push_str(&format!("  {}  {}\n", run.id, one_line(&run.cwd)));
         }
         message.push_str("Compare with one of them: lagtree diff <ID>");
     }
@@ -215,16 +223,16 @@ fn same_directory(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::tests::{store_in, TestDir};
+    use crate::storage::tests::{save_at, store_in, TestDir};
     use crate::testdata::build_trace;
 
     /// Saves a run that started `minute` minutes after noon.
-    fn save(store: &Store, minute: u32, command: &str, cwd: &str) -> Trace {
+    fn save(store: &Store, minute: u64, command: &str, cwd: &str) -> Trace {
         let mut trace = build_trace();
         trace.id = format!("20270101-12{minute:02}00-0000");
         trace.command = command.split(' ').map(String::from).collect();
         trace.cwd = cwd.into();
-        store.save(&trace).unwrap();
+        save_at(store, &trace, minute);
         trace
     }
 
@@ -258,19 +266,46 @@ mod tests {
     }
 
     #[test]
+    fn names_of_directories_cannot_forge_output() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        let evil = "/x\x1b]0;owned\x07\u{9b}2J\n  20270101-999999-ffff  /forged";
+        save(&store, 1, "make all", evil);
+        let last = save(&store, 2, "make all", "/a\nb");
+        let text = previous_run(&store, &last).unwrap_err().message;
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(!text.contains(|c: char| c.is_control() && c != '\n'), "{text:?}");
+    }
+
+    /// A saved command is cleaned when it is read, which must not make it look different.
+    #[test]
+    fn commands_with_carriage_returns_are_found_again() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        let first = save(&store, 1, "sh -c a\r\nb", "/a");
+        save(&store, 2, "sh -c a\r\nb", "/a");
+        let last = store.load("last").unwrap();
+        assert_eq!(previous_run(&store, &last).unwrap().id, first.id);
+    }
+
+    #[test]
     fn damaged_files_are_skipped_in_lists() {
         let dir = TestDir::new();
         let store = store_in(&dir);
         for minute in 1..=4 {
             save(&store, minute, "make", "/a");
         }
+        // Now the newest file.
         std::fs::write(dir.0.join("20270101-120300-0000.json"), "{").unwrap();
-        let (runs, errors) = collect_runs(&store, None).unwrap();
-        assert_eq!((runs.len(), errors.len()), (3, 1));
-        let (runs, errors) = collect_runs(&store, Some(1)).unwrap();
-        assert_eq!((runs.len(), errors.len()), (1, 0));
-        let (runs, _) = collect_runs(&store, Some(2)).unwrap();
-        assert_eq!(runs[1].id, "20270101-120200-0000");
+        let counts = |limit| {
+            let list = collect_runs(&store, limit).unwrap();
+            (list.runs.len(), list.unreadable.len(), list.not_shown)
+        };
+        assert_eq!(counts(None), (3, 1, 0));
+        assert_eq!(counts(Some(1)), (1, 1, 2));
+        assert_eq!(counts(Some(3)), (3, 1, 0));
+        let list = collect_runs(&store, Some(2)).unwrap();
+        assert_eq!(list.runs[1].id, "20270101-120200-0000");
     }
 
     #[test]

@@ -22,7 +22,7 @@ would be one:
 - **Starting the command.** The arguments must reach the program exactly as given. Batch
   files (`.cmd`, `.bat`) on Windows are the difficult case, because `cmd.exe` parses their
   arguments again. lagtree quotes them so that an argument cannot start another command
-  (CVE-2024-24576), and refuses arguments that cannot be passed safely.
+  (CVE-2024-24576, CVE-2024-43402), and refuses arguments that cannot be passed safely.
 - **Reading trace files.** A trace may come from someone else. Opening or comparing one must
   never run anything, write outside the requested output file or crash lagtree, and its text
   must not be able to send control sequences to your terminal.
@@ -38,6 +38,8 @@ the recorded output. Passwords and tokens that were passed as arguments or print
 program are in it, too. lagtree does not detect or remove them.
 
 - Saved runs are kept in your user cache directory, or in `LAGTREE_CACHE_DIR` if it is set.
+- A file written with `-o`, `--md` or `--svg` gets the usual permissions of new files. If it
+  replaces a file, it keeps the permissions of that file where the file system allows it.
 - Check trace files and `--json`, `--md` or `--svg` reports before you attach them to an issue
   or a pull request, or print them in a public CI log.
 

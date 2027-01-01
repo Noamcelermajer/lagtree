@@ -1,5 +1,6 @@
-//! The table printed by `lagtree list`.
+//! The output of `lagtree list`.
 
+use serde::Serialize;
 use unicode_width::UnicodeWidthStr;
 
 use crate::cli::shell_words;
@@ -10,6 +11,19 @@ use crate::time;
 
 /// The command is never cut shorter than this, even if the line gets too long.
 const MIN_COMMAND_WIDTH: usize = 20;
+
+/// What `lagtree list --json` prints. An object, so that it can grow.
+#[derive(Debug, Serialize)]
+pub struct RunList<'a> {
+    schema_version: u32,
+    runs: &'a [StoredRun],
+}
+
+impl<'a> RunList<'a> {
+    pub fn new(runs: &'a [StoredRun]) -> Self {
+        Self { schema_version: 1, runs }
+    }
+}
 
 /// Aligned columns with a header. `width` limits the length of lines, `now` is the
 /// current time in Unix seconds.

@@ -37,7 +37,7 @@ install one binary for your user only. You can also download an archive yourself
 Rust 1.85 or newer:
 
 ```sh
-cargo install --git https://github.com/Noamcelermajer/lagtree
+cargo install --locked --git https://github.com/Noamcelermajer/lagtree
 ```
 
 Then try it on something slow:
@@ -60,13 +60,17 @@ alone.
 
 <img src="assets/waterfall.svg" alt="Waterfall chart of the processes started by npm run ci" width="900">
 
-Bars are darker where a process used more CPU, so waiting looks different from working. Groups of similar
-workers become one row (`rustc ×32`). Each row shows wall time, CPU time, peak memory and I/O.
+Groups of similar workers become one row (`rustc ×32`). In the terminal, such a row is dark where the workers
+used the CPU and light where they waited; the bar of a single process is solid. In the image, blue bars used the
+CPU, and gray bars were mostly idle (under 10% CPU).
+
+In the terminal, each row shows the wall time and, if there is room, CPU time (from 80 columns), peak memory
+(from 96) and I/O (from 120). `--json` always has all of them. The image shows the wall time only.
 
 ### 3. The silent waits, with the processes that ran during them
 
-When a command prints nothing for a while, lagtree names the gap, the lines around it, and which processes
-were busy or idle in that time.
+When a command prints nothing for a while, lagtree names the gap, the lines around it, the processes that ran
+in that time, and how much CPU time they used in it. That tells hard work from waiting for something else.
 
 ### 4. A before and after comparison
 
@@ -88,8 +92,10 @@ whether the change is larger than the spread between runs.
 | --- | --- |
 | `lagtree -- <command>` | Run a command and show the report |
 | `lagtree last` | Show the last report again |
-| `lagtree list` | List the saved runs (the newest 50 are kept) |
+| `lagtree list` | List the newest 20 saved runs; `--limit 0` lists all. lagtree keeps 50 |
 | `lagtree diff` | Compare the last two runs of the same command |
+| `lagtree -o before.json -- <command>` | Also write a trace file, to keep or to share |
+| `lagtree last -o before.json` | Write the trace file of the last run afterwards |
 | `lagtree diff before.json after.json` | Compare two trace files |
 | `lagtree replay trace.json` | Show the report for a trace file, for example from CI |
 | `lagtree last --svg report.svg` | Save the report as an image |
@@ -99,9 +105,38 @@ whether the change is larger than the spread between runs.
 
 Run `lagtree --help` for all options. The exit code is the command's own, so lagtree can stay in scripts.
 
+In Windows PowerShell 5.1, write Markdown and images with a file name (`--md report.md`) and not with `>`,
+which damages the characters of the chart. `--json` is not affected.
+
+### For coding agents and scripts
+
+Without a measurement, a coding agent that should make a build faster has to guess from the configuration which
+step is slow. These commands show it, and then whether the change helped:
+
+```sh
+lagtree --summary-only --md -- npm run build
+# ...change something...
+lagtree --summary-only --md -- npm run build
+lagtree diff --md
+```
+
+- **stdout** gets one Markdown report of about a page: the processes, the longest waits and what ran during them.
+- **stderr** gets messages from lagtree, such as a command that was not found. Without `--summary-only` it also
+  gets the output of the command. The usual report is only added if stderr is a terminal.
+- `--summary-only` hides error messages of the command, too. They are in the trace: `lagtree last --json`.
+- `--json` prints everything that was recorded: all processes and all lines of output (up to 50,000, each cut
+  after 200 characters). That can be many megabytes, so `--md` is the better choice for reading.
+- `lagtree list --json` and `lagtree diff --json` work as well. All JSON has a `schema_version`, and the format
+  can still change before 1.0. In the list, `wall_ms` is the median if a run was repeated with `--runs`.
+
 ### In GitHub Actions
 
+For Linux and macOS runners:
+
 ```yaml
+- run: |
+    curl -fsSL https://raw.githubusercontent.com/Noamcelermajer/lagtree/main/install.sh | sh
+    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 - run: lagtree --md "$GITHUB_STEP_SUMMARY" -o trace.json -- npm run ci
 - uses: actions/upload-artifact@v4
   if: always()
@@ -117,15 +152,20 @@ The report names the method it used, because they are not equally precise.
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
 | Method | Job object with completion port | `/proc`, read every 5 ms | `libproc`, read every 5 ms |
-| Finds very short processes | Every one | Can miss those shorter than about 5 ms | Can miss those shorter than about 5 ms |
+| Finds very short processes | Yes, the system announces each one | Can miss those shorter than about 5 ms | Can miss those shorter than about 5 ms |
 | Start and end times | Exact | Start exact to 10 ms, end to about 5 ms | Start exact, end to about 5 ms |
 | CPU time and peak memory | Exact, at exit | Last reading before exit | Last reading before exit |
-| I/O | All reads and writes, files, pipes and network | Same, per process | Disk only |
+| I/O | Bytes passed through read and write calls: files and pipes, but hardly any network traffic | Same | Disk only |
 
 - On Linux and macOS the totals for the whole command come from the operating system, so CPU time is
   complete even if a short process was missed.
 - lagtree shows *that* a process was busy or idle, not *why*. Use a sampling profiler for that next step.
-- A "stall" means no output. The command may have been working hard; the CPU figure tells you which.
+- A "stall" means no output. The command may have been working hard; the CPU figure tells you which. It comes
+  from samples taken about every 50 ms, as does the shading of grouped rows, so it is rough for very short waits.
+- On macOS without a pseudo terminal (in CI, in a pipe, or with `--pipe`), a background process is missed if
+  its parent exits within about 5 ms of starting it, however long it runs itself.
+- lagtree does not wait for background processes that are still running when the command has exited. What they
+  print after that is not shown, and they can fail when they write more.
 - Work done by a daemon that was already running (Docker, Gradle, a language server) belongs to that daemon
   and does not show up.
 

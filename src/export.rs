@@ -3,6 +3,8 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 use crate::diff::TraceDiff;
 use crate::model::Trace;
 use crate::render::{markdown, svg, terminal, ReportOptions};
@@ -49,14 +51,35 @@ impl Subject<'_> {
 
     fn export(self, format: Format, opts: &ReportOptions) -> io::Result<String> {
         Ok(match (format, self) {
-            (Format::Json, Self::Trace(trace)) => serde_json::to_string_pretty(trace)?,
-            (Format::Json, Self::Diff(diff)) => serde_json::to_string_pretty(diff)?,
+            (Format::Json, Self::Trace(trace)) => json(trace)?,
+            (Format::Json, Self::Diff(diff)) => json(diff)?,
             (Format::Markdown, Self::Trace(trace)) => markdown::report(trace, opts),
             (Format::Markdown, Self::Diff(diff)) => markdown::diff_report(diff, opts),
             (Format::Svg, Self::Trace(trace)) => svg::report(trace, opts),
             (Format::Svg, Self::Diff(diff)) => svg::diff_report(diff, opts),
         })
     }
+}
+
+/// JSON in plain ASCII. Windows PowerShell 5.1 decodes the output of programs with an old
+/// code page before it writes it to a file, which would garble everything else.
+pub fn json(value: &impl Serialize) -> io::Result<String> {
+    let text = serde_json::to_string_pretty(value)?;
+    if text.is_ascii() {
+        return Ok(text);
+    }
+    let mut ascii = String::with_capacity(text.len() + text.len() / 4);
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii.push(c);
+        } else {
+            // Other characters only occur within strings.
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                ascii.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    Ok(ascii)
 }
 
 /// The exports requested on the command line. At most one of them goes to stdout.
@@ -134,7 +157,11 @@ fn same_target(a: &Target, b: &Target) -> bool {
     match (a, b) {
         (Target::File(a), Target::File(b)) => {
             let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-            full(a) == full(b)
+            let (a, b) = (full(a), full(b));
+            // The usual file systems of these two ignore case.
+            let ignores_case = cfg!(any(windows, target_os = "macos"));
+            let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+            a == b || (ignores_case && lower(&a) == lower(&b))
         }
         _ => a == b,
     }
@@ -162,7 +189,8 @@ pub fn print(text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::tests::{whole_trace, TestDir};
+    use crate::storage::tests::TestDir;
+    use crate::testdata::build_trace;
 
     fn file(path: impl Into<PathBuf>) -> Target {
         Target::File(path.into())
@@ -193,6 +221,17 @@ mod tests {
         assert!(Exports::new(same).unwrap_err().contains("overwrite"));
         let different = vec![(Format::Json, file("a")), (Format::Markdown, file("b"))];
         assert!(Exports::new(different).is_ok());
+        let case = vec![(Format::Json, file("Ä.json")), (Format::Markdown, file("ä.json"))];
+        assert_eq!(Exports::new(case).is_err(), cfg!(any(windows, target_os = "macos")));
+    }
+
+    #[test]
+    fn json_is_plain_ascii_and_keeps_the_text() {
+        let text = "héllo \u{9b}31m שלום 👩 \"\\\n";
+        let json = json(&[text]).unwrap();
+        assert!(json.is_ascii() && json.contains("\\u009b31m"), "{json}");
+        assert!(json.contains("\\ud83d\\udc69"), "{json}");
+        assert_eq!(serde_json::from_str::<[String; 1]>(&json).unwrap(), [text]);
     }
 
     #[test]
@@ -203,7 +242,7 @@ mod tests {
             Exports::new(vec![(Format::Markdown, file(&bad)), (Format::Json, file(&good))])
                 .unwrap();
         assert!(exports.check_files().unwrap_err().contains("does not exist"));
-        let trace = whole_trace();
+        let trace = build_trace();
         let errors = exports.write(Subject::Trace(&trace), &ReportOptions::default());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].starts_with("cannot write ") && errors[0].contains("report.md"));

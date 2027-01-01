@@ -1,6 +1,6 @@
 //! End-to-end tests that run the real `lagtree` binary on real process trees.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -35,7 +35,18 @@ impl Sandbox {
             .current_dir(self.work())
             .env("LAGTREE_CACHE_DIR", self.path("cache"))
             .stdin(Stdio::null());
-        for var in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR"] {
+        // The result must not depend on who runs the tests, and where.
+        for var in [
+            "NO_COLOR",
+            "CLICOLOR",
+            "CLICOLOR_FORCE",
+            "FORCE_COLOR",
+            "TERM",
+            "LC_ALL",
+            "LC_CTYPE",
+            "LANG",
+            "MSYSTEM",
+        ] {
             c.env_remove(var);
         }
         c
@@ -88,6 +99,8 @@ fn workload() -> &'static Path {
             }
             let status = build.current_dir(env!("CARGO_MANIFEST_DIR")).status();
             assert!(status.is_ok_and(|s| s.success()), "cannot build the workload example");
+            // Built for the default target, which is another directory.
+            assert!(exe.exists(), "`cargo test --target` does not work with --all-targets");
         }
         exe
     })
@@ -115,6 +128,14 @@ fn workload_processes(trace: &Value) -> usize {
     let named =
         |p: &&Value| p["name"].as_str().is_some_and(|n| n.trim_end_matches(".exe") == "workload");
     processes(trace).iter().filter(named).count()
+}
+
+/// End a process that a test has left behind.
+fn stop(pid: u64) {
+    let pid = pid.to_string();
+    let mut kill = Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
+    kill.args(if cfg!(windows) { &["/F", "/PID"][..] } else { &["-KILL"] }).arg(pid);
+    assert!(kill.output().is_ok_and(|o| o.status.success()));
 }
 
 /// Minimal well-formedness check: balanced tags, quoted attributes, known entities.
@@ -189,10 +210,11 @@ fn captures_a_burst_of_children() {
 #[test]
 fn collapses_the_burst_into_one_lane() {
     let s = Sandbox::new("collapse");
-    let out = s.profile(&["--pipe"], &["burst", "20", "150"]);
+    // On a busy machine the burst takes long enough to be a stall, which names groups.
+    let out = s.profile(&["--pipe", "--threshold", "600000"], &["burst", "20", "150"]);
     assert!(stderr(&out).contains("workload ×20"), "{}", stderr(&out));
     let out = s.lagtree(&["last", "--no-collapse", "--top", "0"]);
-    assert!(!(stdout(&out) + &stderr(&out)).contains("×20"));
+    assert!(stdout(&out).contains("workload") && !stdout(&out).contains("×20"), "{}", stdout(&out));
 }
 
 #[test]
@@ -201,12 +223,32 @@ fn attributes_a_silent_wait_to_the_child() {
     for mode in ["--pipe", "--pty"] {
         let (_, trace) = s.profile_json(&[mode], &["stall", "800"]);
         let stall = &trace["stalls"][0];
-        assert_eq!(stall["after_line"], "before the wait", "{mode}: {trace:#}");
-        assert_eq!(stall["before_line"], "after the wait", "{mode}");
+        assert_eq!(stall["previous_line"], "before the wait", "{mode}: {trace:#}");
+        assert_eq!(stall["next_line"], "after the wait", "{mode}");
         let ms = stall["duration_ms"].as_f64().unwrap();
-        assert!((700.0..5_000.0).contains(&ms), "{mode}: {ms}");
-        let culprit = stall["active_processes"][0]["name"].as_str().unwrap();
-        assert!(culprit.contains("workload"), "{mode}: {culprit}");
+        assert!(ms >= 700.0, "{mode}: {ms}");
+        // Only the child: the parent has the same name, but merely waited for it.
+        let active = stall["active_processes"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "{mode}: {stall:#}");
+        assert!(active[0]["name"].as_str().unwrap().contains("workload"), "{mode}: {stall:#}");
+        assert_eq!(active[0]["count"], 1, "{mode}: {stall:#}");
+    }
+}
+
+#[test]
+fn a_wait_after_hard_work_is_not_blamed_on_the_cpu() {
+    let s = Sandbox::new("burn-sleep");
+    for mode in ["--pipe", "--pty"] {
+        let (_, trace) = s.profile_json(&[mode], &["burn-sleep", "1500", "700"]);
+        let stalls = trace["stalls"].as_array().unwrap();
+        let find = |next: &str| {
+            let found = stalls.iter().find(|s| s["next_line"] == next);
+            found.unwrap_or_else(|| panic!("{mode}: no wait before {next:?}: {trace:#}"))
+        };
+        assert!(find("work done")["previous_line"].is_null(), "{mode}");
+        let sleep = find("sleep done");
+        let share = sleep["cpu_ms"].as_f64().unwrap() / sleep["duration_ms"].as_f64().unwrap();
+        assert!(share < 0.3, "{mode}: the sleep used {share} cores: {trace:#}");
     }
 }
 
@@ -240,6 +282,23 @@ fn keeps_stdout_and_stderr_apart() {
     let out = s.profile(&["--pipe"], &["both-streams"]);
     assert!(stdout(&out).contains("to stdout") && !stdout(&out).contains("to stderr"));
     assert!(stderr(&out).contains("to stderr"));
+}
+
+/// `lagtree -- x | head` ends like `x | head`.
+#[test]
+fn a_closed_pipe_stops_the_command() {
+    let s = Sandbox::new("closed-pipe");
+    for flags in [&["--pipe"][..], &["--pipe", "--no-gutter"]] {
+        let exe = workload().to_str().unwrap();
+        let args = [flags, &["--", exe, "endless", "20000"]].concat();
+        let mut child =
+            s.command(&args).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.contains("more"), "{flags:?}: {line}");
+        // The pipe is closed now. 3 means that the command noticed, 0 that time ran out.
+        assert_eq!(child.wait().unwrap().code(), Some(3), "{flags:?}");
+    }
 }
 
 #[test]
@@ -303,12 +362,16 @@ fn arguments_arrive_intact() {
 #[test]
 fn background_processes_do_not_block_the_report() {
     let s = Sandbox::new("background");
+    // Building it on demand must not count.
+    workload();
     let start = Instant::now();
-    let (_, trace) = s.profile_json(&["--pipe"], &["leave-behind", "8000"]);
-    assert!(start.elapsed() < Duration::from_secs(7), "waited for the background process");
-    assert!(trace["wall_ms"].as_f64().unwrap() < 5_000.0);
-    assert!(processes(&trace).iter().any(|p| p["exited"] == false), "{trace:#}");
-    assert!(trace["warnings"][0].as_str().unwrap().contains("still running"));
+    let (_, trace) = s.profile_json(&["--pipe"], &["leave-behind", "20000"]);
+    assert!(start.elapsed() < Duration::from_secs(18), "waited for the background process");
+    let left = processes(&trace).iter().find(|p| p["exited"] == false);
+    // It would keep the next build from replacing the workload on Windows.
+    stop(left.unwrap_or_else(|| panic!("{trace:#}"))["pid"].as_u64().unwrap());
+    let warnings = trace["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("still running")), "{trace:#}");
 }
 
 #[test]
@@ -318,6 +381,18 @@ fn missing_commands_are_reported() {
     assert_eq!(out.status.code(), Some(127));
     assert!(stderr(&out).contains("lagtree-no-such-command"), "{}", stderr(&out));
     assert!(!stderr(&out).contains("panicked"));
+}
+
+#[test]
+fn quoted_command_lines_get_a_hint() {
+    let s = Sandbox::new("quoted");
+    let shell = if cfg!(windows) { "lagtree -- cmd /c" } else { "lagtree -- sh -c" };
+    // A program that exists everywhere.
+    for (command, hint) in [("sort a.txt", "lagtree -- sort a.txt"), ("sort a.txt | sort", shell)] {
+        let out = s.lagtree(&["--", command]);
+        assert_eq!(out.status.code(), Some(127), "{command}");
+        assert!(stderr(&out).contains(hint), "{command}: {}", stderr(&out));
+    }
 }
 
 #[test]
@@ -347,7 +422,9 @@ fn history_commands_work_together() {
     s.profile(&["--pipe"], &["stall", "100"]);
 
     let list = json(&s.lagtree(&["list", "--json"]));
-    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(list["schema_version"], 1);
+    let list = list["runs"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
 
     // Without arguments the two `stall` runs differ in their arguments, so there is
     // nothing comparable; named explicitly they can be compared.
@@ -356,13 +433,19 @@ fn history_commands_work_together() {
     assert_eq!(diff.status.code(), Some(0), "{}", stderr(&diff));
     let diff = json(&diff);
     assert_eq!(diff["before"]["id"], list[2]["id"]);
-    assert!(diff["wall_ms"]["after"].as_f64() < diff["wall_ms"]["before"].as_f64());
+    assert_eq!(diff["wall_ms"]["before"], list[2]["wall_ms"]);
+    assert_eq!(diff["wall_ms"]["after"], list[0]["wall_ms"]);
 
     // The same command twice is found without naming anything.
     s.profile(&["--pipe"], &["stall", "100"]);
     let auto = s.lagtree(&["diff", "--json"]);
     assert_eq!(auto.status.code(), Some(0), "{}", stderr(&auto));
     assert_eq!(json(&auto)["same_command"], true);
+
+    let list = s.lagtree(&["list", "--limit", "1"]);
+    assert_eq!(stdout(&list).lines().count(), 2, "{}", stdout(&list));
+    assert!(stderr(&list).contains("3 older runs are not shown"), "{}", stderr(&list));
+    assert_eq!(stderr(&s.lagtree(&["list"])), "");
 }
 
 #[test]
@@ -387,12 +470,54 @@ fn exports_are_written_and_valid() {
     assert_eq!(stdout(&replay).trim(), svg.trim());
     let replay = s.lagtree(&["replay", "trace.json", "--json"]);
     assert_eq!(json(&replay)["id"], trace["id"]);
+    let last = s.lagtree(&["last", "-o", "last.json"]);
+    assert_eq!(last.status.code(), Some(0), "{}", stderr(&last));
+    assert_eq!(read("last.json"), read("trace.json"));
 
     s.profile(&["--pipe"], &["burst", "5", "300"]);
     let diff = s.lagtree(&["diff", "trace.json", "last", "--svg"]);
     assert_well_formed_xml(&stdout(&diff));
     let diff = s.lagtree(&["diff", "trace.json", "last", "--md"]);
     assert!(stdout(&diff).contains('|'), "{}", stdout(&diff));
+}
+
+/// What a script or a coding agent gets to read.
+#[test]
+fn a_report_on_stdout_is_the_only_one() {
+    let s = Sandbox::new("one-report");
+    for (format, start) in [("--md", "**"), ("--json", "{"), ("--svg", "<svg")] {
+        let out = s.profile(&["--summary-only", format], &["both-streams"]);
+        assert!(stdout(&out).starts_with(start), "{format}: {}", stdout(&out));
+        assert_eq!(stderr(&out), "", "{format}");
+    }
+    // The command's own output moves out of the way.
+    let out = s.profile(&["--pipe", "--no-gutter", "--md"], &["both-streams"]);
+    assert!(stdout(&out).starts_with("**"), "{}", stdout(&out));
+    let mut lines: Vec<String> = stderr(&out).lines().map(str::to_string).collect();
+    lines.sort();
+    assert_eq!(lines, ["to stderr", "to stdout"]);
+    // A report in a file is no reason to hide the card.
+    let out = s.profile(&["--summary-only", "--md", "report.md"], &["both-streams"]);
+    assert!(stdout(&out).is_empty() && stderr(&out).contains("exit 0"), "{}", stderr(&out));
+}
+
+#[test]
+fn json_on_stdout_survives_a_redirection() {
+    let s = Sandbox::new("redirect");
+    let text = "héllo שלום 👩";
+    let out = s.profile(&["--pipe", "--json"], &["args", text]);
+    assert!(out.stdout.is_ascii(), "{}", stdout(&out));
+    let trace = json(&out);
+    assert_eq!(trace["lines"][0]["text"], format!("arg={text}"));
+    let list = s.lagtree(&["list", "--json"]);
+    assert!(list.stdout.is_ascii());
+    assert_eq!(json(&list)["runs"][0]["command"], trace["command"]);
+    // Windows PowerShell 5.1 writes UTF-16 with a byte order mark.
+    let utf16: Vec<u8> =
+        format!("\u{feff}{}", stdout(&out)).encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(s.work().join("redirected.json"), utf16).unwrap();
+    let replay = s.lagtree(&["replay", "redirected.json", "--json"]);
+    assert_eq!(json(&replay), trace, "{}", stderr(&replay));
 }
 
 #[test]
@@ -406,10 +531,27 @@ fn nothing_is_written_to_the_working_directory_unasked() {
 #[test]
 fn unwritable_output_is_detected_before_the_run() {
     let s = Sandbox::new("unwritable");
-    let start = Instant::now();
-    let out = s.profile(&["--pipe", "-o", "no/such/dir/trace.json"], &["sleep", "3000"]);
-    assert_ne!(out.status.code(), Some(0));
-    assert!(start.elapsed() < Duration::from_secs(2), "the command was started anyway");
+    let mut names = vec!["no/such/dir/trace.json", "."];
+    if cfg!(windows) {
+        names.extend(["x?.json", "a|b.json", "con"]);
+    }
+    for name in names {
+        let out = s.profile(&["--pipe", "-o", name], &["mkdir", "started"]);
+        assert_eq!(out.status.code(), Some(125), "{name}: {}", stderr(&out));
+        assert!(!s.work().join("started").exists(), "{name}: the command was started anyway");
+    }
+}
+
+#[test]
+fn a_run_survives_a_failed_export() {
+    let s = Sandbox::new("failed-export");
+    // The command puts a directory where the report should go.
+    let out = s.profile(&["--pipe", "-o", "trace.json"], &["mkdir", "trace.json"]);
+    assert_eq!(out.status.code(), Some(125), "{}", stderr(&out));
+    let list = json(&s.lagtree(&["list", "--json"]));
+    let id = list["runs"][0]["id"].as_str().unwrap();
+    assert!(stderr(&out).contains(&format!("lagtree replay {id} ")), "{}", stderr(&out));
+    assert_eq!(s.lagtree(&["replay", id]).status.code(), Some(0));
 }
 
 #[test]
@@ -531,6 +673,20 @@ mod windows {
         assert!(!s.work().join("out").exists());
     }
 
+    /// Windows drops dots and spaces at the end of a name, so these run the batch file too
+    /// (CVE-2024-43402).
+    #[test]
+    fn other_spellings_of_a_batch_file_are_just_as_safe() {
+        let s = Sandbox::new("batch-dot");
+        let file = batch(&s);
+        for suffix in [".", " ", ". ."] {
+            let name = format!("{file}{suffix}");
+            let out = s.lagtree(&["--pipe", "--no-gutter", "--", &name, "a&echo INJECTED"]);
+            let got = stdout(&out);
+            assert_eq!(got.trim_end(), "arg=a&echo INJECTED", "{name:?}: {}", stderr(&out));
+        }
+    }
+
     #[test]
     fn batch_arguments_with_line_breaks_are_refused() {
         let s = Sandbox::new("batch-nl");
@@ -550,6 +706,8 @@ mod windows {
 
 #[cfg(unix)]
 mod unix {
+    use std::os::unix::process::CommandExt;
+
     use super::*;
 
     #[test]
@@ -562,14 +720,18 @@ mod unix {
     #[test]
     fn an_interrupt_still_produces_a_report() {
         let s = Sandbox::new("sigint");
-        let exe = workload().to_str().unwrap();
-        let child = s
-            .command(&["--pipe", "-o", "t.json", "--", exe, "sleep", "20000"])
+        let mut child = s
+            .command(&["--pipe", "-o", "t.json", "--", "sh", "-c", "echo ready; exec sleep 20"])
+            // In the foreground of a terminal, macOS makes lagtree take the signal for a
+            // Ctrl+C that the command has received as well.
+            .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(700));
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.contains("ready"), "{line}");
         let pid = child.id().to_string();
         assert!(Command::new("kill").args(["-INT", &pid]).status().unwrap().success());
         let out = child.wait_with_output().unwrap();

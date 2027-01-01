@@ -31,7 +31,7 @@
         if ($architecture -eq 'ARM64') {
             Write-Host 'There is no ARM64 build yet. This installs the x64 build, which Windows 11 runs in emulation.'
         } elseif ($architecture -ne 'AMD64') {
-            throw "There is no prebuilt binary for Windows on $architecture. With Rust installed you can build it yourself: cargo install --git $repoUrl"
+            throw "There is no prebuilt binary for Windows on $architecture. With Rust installed you can build it yourself: cargo install --locked --git $repoUrl"
         }
     }
 

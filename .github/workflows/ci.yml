@@ -22,6 +22,30 @@ defaults:
     shell: bash
 
 jobs:
+  docs:
+    name: Links in the README
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that linked files exist
+        run: |
+          set -euo pipefail
+          # [text](target), src="target" and href="target", without web addresses.
+          files=$(grep -oE '\]\([^)]+|(src|href)="[^"]+' README.md |
+            sed -E 's/^(\]\(|[a-z]+=")//; s/#.*//' | grep -vE '^(https?:|$)' | sort -u)
+          missing=0
+          for file in $files; do
+            if [ ! -e "$file" ]; then
+              echo "::error file=README.md::$file does not exist"
+              missing=1
+            fi
+          done
+          exit $missing
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -52,7 +76,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --all-targets --locked
+        run: cargo test --locked
 
       - name: Build release
         run: cargo build --release --locked

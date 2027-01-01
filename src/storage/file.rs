@@ -14,7 +14,7 @@ const TEMP_SUFFIX: &str = ".tmp";
 pub enum Access {
     /// Only the user: cached traces contain command lines and output.
     Private,
-    /// Whatever the umask says, like any other program's output.
+    /// Like the file that gets replaced, otherwise whatever the umask says.
     Default,
 }
 
@@ -32,13 +32,15 @@ pub fn write(
     }
     // A link keeps pointing to its target, which gets the new content.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut temp = TempFile::create(parent_of(&target), access)?;
+    let existing = fs::metadata(&target).ok().filter(fs::Metadata::is_file);
+    let replaced = existing.filter(|_| access == Access::Default);
+    let mut temp = TempFile::create(parent_of(&target), access, replaced.as_ref())?;
     if let Some(file) = &mut temp.file {
         let mut out = BufWriter::new(file);
         fill(&mut out)?;
         out.flush()?;
     }
-    temp.rename_to(&target)
+    temp.move_to(&target, replaced.is_some())
 }
 
 /// Find out early whether [`write`] is going to work.
@@ -54,8 +56,8 @@ pub fn check_writable(path: &Path) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "it is read-only"));
         }
     }
-    if path.file_name().is_none() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "it is not a file name"));
+    if !is_file_name(path) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "it is not a valid file name"));
     }
     let dir = parent_of(path);
     match fs::metadata(dir) {
@@ -67,7 +69,22 @@ pub fn check_writable(path: &Path) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     }
-    TempFile::create(dir, Access::Default).map(drop)
+    TempFile::create(dir, Access::Default, None).map(drop)
+}
+
+#[cfg(windows)]
+fn is_file_name(path: &Path) -> bool {
+    let Some(name) = path.file_name() else { return false };
+    let forbidden = |c: char| c.is_ascii_control() || "<>:\"|?*".contains(c);
+    // Windows turns `con` into `\\.\con` in every directory, but leaves `con.json` alone.
+    let is_reserved = std::path::absolute(path)
+        .is_ok_and(|p| p.as_os_str().to_string_lossy().starts_with(r"\\.\"));
+    !name.to_string_lossy().contains(forbidden) && !is_reserved
+}
+
+#[cfg(not(windows))]
+fn is_file_name(path: &Path) -> bool {
+    path.file_name().is_some()
 }
 
 /// Exists, but is neither a regular file nor a directory: `/dev/null`, a pipe.
@@ -108,11 +125,12 @@ struct TempFile {
 }
 
 impl TempFile {
-    fn create(dir: &Path, access: Access) -> io::Result<Self> {
+    /// `replaced` describes the file whose permissions the new one gets.
+    fn create(dir: &Path, access: Access, replaced: Option<&fs::Metadata>) -> io::Result<Self> {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        restrict(&mut options, access);
+        restrict(&mut options, access == Access::Private || replaced.is_some());
         loop {
             let nanos =
                 SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
@@ -122,7 +140,13 @@ impl TempFile {
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
             match options.open(&path) {
-                Ok(file) => return Ok(Self { path, file: Some(file) }),
+                Ok(file) => {
+                    let temp = Self { path, file: Some(file) };
+                    if let Some(replaced) = replaced {
+                        temp.copy_permissions(replaced)?;
+                    }
+                    return Ok(temp);
+                }
                 // Left behind by an earlier process with the same id.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
@@ -130,10 +154,25 @@ impl TempFile {
         }
     }
 
-    fn rename_to(mut self, target: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fn copy_permissions(&self, from: &fs::Metadata) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = from.permissions().mode() & 0o777;
+        self.file.as_ref().map_or(Ok(()), |f| f.set_permissions(fs::Permissions::from_mode(mode)))
+    }
+
+    /// Windows copies them in [`replace`].
+    #[cfg(not(unix))]
+    fn copy_permissions(&self, _from: &fs::Metadata) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn move_to(mut self, target: &Path, keep_permissions: bool) -> io::Result<()> {
         // Closes the file, which Windows wants before a rename.
         self.file = None;
-        let result = rename(&self.path, target);
+        let replaced =
+            cfg!(windows) && keep_permissions && retry(|| replace(&self.path, target)).is_ok();
+        let result = if replaced { Ok(()) } else { retry(|| fs::rename(&self.path, target)) };
         if result.is_ok() {
             self.path = PathBuf::new();
         }
@@ -151,29 +190,56 @@ impl Drop for TempFile {
 }
 
 #[cfg(unix)]
-fn restrict(options: &mut OpenOptions, access: Access) {
+fn restrict(options: &mut OpenOptions, private: bool) {
     use std::os::unix::fs::OpenOptionsExt;
-    if access == Access::Private {
+    if private {
         options.mode(0o600);
     }
 }
 
 #[cfg(not(unix))]
-fn restrict(_options: &mut OpenOptions, _access: Access) {}
+fn restrict(_options: &mut OpenOptions, _private: bool) {}
 
-fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    // Virus scanners and indexers briefly open new files on Windows, which makes the
-    // rename fail although nothing is wrong.
+/// Put a new file in the place of an existing one, which passes its permissions on. Some
+/// file systems cannot do that.
+#[cfg(windows)]
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    let none = std::ptr::null();
+    // SAFETY: both names end with a zero, and the other parameters are optional.
+    let ok = unsafe { ReplaceFileW(to.as_ptr(), from.as_ptr(), none, 0, none.cast(), none.cast()) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Virus scanners and indexers briefly open new files on Windows, which makes moving them
+/// fail although nothing is wrong.
+fn retry(action: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
     let attempts = if cfg!(windows) { 6 } else { 1 };
     let mut pause = Duration::from_millis(5);
     for _ in 1..attempts {
-        match fs::rename(from, to) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => std::thread::sleep(pause),
+        match action() {
+            Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) => {
+                std::thread::sleep(pause);
+            }
             result => return result,
         }
         pause *= 2;
     }
-    fs::rename(from, to)
+    action()
 }
 
 #[cfg(test)]
@@ -259,6 +325,7 @@ pub mod tests {
         assert_eq!(message(&dir.0), "it is a directory");
         assert!(message(&dir.0.join("no/new.md")).ends_with("no does not exist"));
         assert!(check_writable(&file.join("new.md")).is_err());
+        assert!(check_writable(&dir.0.join("..")).is_err());
         assert_eq!(dir.names(), ["file.md"]);
         assert_eq!(fs::read_to_string(&file).unwrap(), "x");
     }
@@ -284,6 +351,69 @@ pub mod tests {
         }
         remove_stale_temp_files(&dir.0, Duration::from_secs(3600));
         assert_eq!(dir.names(), [".lagtree-notes", ".other.tmp", "x.json"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn impossible_names_are_noticed() {
+        let dir = TestDir::new();
+        for name in ["x?.json", "a<b.json", "a|b", "a\tb", "ab:cd.json", "*"] {
+            let error = check_writable(&dir.0.join(name)).unwrap_err();
+            assert_eq!(error.to_string(), "it is not a valid file name", "{name}");
+        }
+        for name in ["con", "AUX", "com1", "prn"] {
+            assert!(check_writable(Path::new(name)).is_err(), "{name}");
+        }
+        for name in ["con.json", "nul.md", "consul", "ünï.md", "a b.md"] {
+            check_writable(&dir.0.join(name)).unwrap();
+            write_text(&dir.0.join(name), "x").unwrap();
+        }
+        assert_eq!(dir.names().len(), 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        let dir = TestDir::new();
+        let path = dir.0.join("private.md");
+        fs::write(&path, "old").unwrap();
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls").arg(&path).args(args).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let inherited = icacls(&[]);
+        // Everyone, named by its id because the name depends on the language.
+        icacls(&["/inheritance:r", "/grant:r", "*S-1-1-0:F"]);
+        let restricted = icacls(&[]);
+        assert_ne!(restricted, inherited);
+        write_text(&path, "new").unwrap();
+        assert_eq!(icacls(&[]), restricted);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(dir.names(), ["private.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let path = dir.0.join("report.md");
+        for mode in [0o600, 0o640, 0o666] {
+            fs::write(&path, "old").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            write(&path, Access::Default, |out| {
+                // Not even the unfinished file is open to others.
+                for name in dir.names() {
+                    let meta = fs::metadata(dir.0.join(name)).unwrap();
+                    assert_eq!(meta.permissions().mode() & 0o777, mode);
+                }
+                out.write_all(b"new")
+            })
+            .unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, mode);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        }
     }
 
     #[cfg(windows)]

@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use crate::analyze;
 use crate::app::{announce, report_options, say, Failure};
 use crate::cli::RunRequest;
-use crate::export::Subject;
+use crate::export::{Exports, Subject};
 use crate::model::{IoMode, MultiRunStats, RawRunOutcome, RunOptions, Trace, TRACE_SCHEMA_VERSION};
 use crate::platform;
 use crate::render::format;
@@ -53,7 +53,9 @@ pub fn execute(request: &RunRequest) -> Result<i32, Failure> {
     let saved = Store::open_default().and_then(|store| store.save(&trace));
     let report = report_options(&request.output, terminals.stderr, &term::process_env);
     let subject = Subject::Trace(&trace);
-    announce(&subject.terminal(&report));
+    if shows_card(exports, terminals) {
+        announce(&subject.terminal(&report));
+    }
     let errors = exports.write(subject, &report);
     for error in &errors {
         say(error);
@@ -61,11 +63,17 @@ pub fn execute(request: &RunRequest) -> Result<i32, Failure> {
     match &saved {
         Err(e) => say(&format!("warning: this run could not be saved: {e}")),
         Ok(_) if !errors.is_empty() => {
-            say("the run itself is saved, lagtree last can export it again")
+            say(&format!("the run itself is saved, lagtree replay {} can export it", trace.id))
         }
         Ok(_) => {}
     }
     Ok(if trace.exit_code == 0 && !errors.is_empty() { LAGTREE_FAILED } else { trace.exit_code })
+}
+
+/// Scripts, CI logs and coding agents read both streams. They should not get the same
+/// report twice.
+fn shows_card(exports: &Exports, terminals: Terminals) -> bool {
+    terminals.stderr || !exports.use_stdout()
 }
 
 fn is_repeated(request: &RunRequest) -> bool {
@@ -399,6 +407,19 @@ mod tests {
         assert!(export.color && export.output_to_stderr && export.mode == IoMode::Pty);
         let to_file = options("--md out.md -- x", piped);
         assert!(!to_file.color && !to_file.output_to_stderr);
+    }
+
+    #[test]
+    fn nobody_reads_the_same_report_twice() {
+        let shown = |line: &str, stderr| {
+            shows_card(&request(line).output.exports, Terminals { stderr, ..TERMINAL })
+        };
+        for line in ["--md -- x", "--json -- x", "--svg - -- x"] {
+            assert!(shown(line, true) && !shown(line, false), "{line}");
+        }
+        for line in ["-- x", "--md a.md -o b.json -- x"] {
+            assert!(shown(line, true) && shown(line, false), "{line}");
+        }
     }
 
     #[test]

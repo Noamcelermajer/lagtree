@@ -31,7 +31,7 @@ cleanup() {
 }
 
 build_hint() {
-    printf 'With Rust installed you can build it yourself:\n  cargo install --git %s' "$repo_url"
+    printf 'With Rust installed you can build it yourself:\n  cargo install --locked --git %s' "$repo_url"
 }
 
 detect_target() {

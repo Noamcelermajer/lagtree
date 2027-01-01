@@ -73,6 +73,8 @@ For maintainers:
    keeps line breaks in release notes.
 3. Commit, push to `main` and wait for CI.
 4. Push the tag: `git tag vx.y.z && git push origin vx.y.z`.
+5. When the release is out, set the new version and checksums in
+   [homebrew-tap](https://github.com/Noamcelermajer/homebrew-tap).
 
 The release workflow compares the tag with `Cargo.toml`, runs the tests, builds the archives
 for all four targets, writes `SHA256SUMS.txt`, attests the build and creates the GitHub

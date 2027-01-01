@@ -31,6 +31,12 @@ irm https://raw.githubusercontent.com/Noamcelermajer/lagtree/main/install.ps1 | 
 curl -fsSL https://raw.githubusercontent.com/Noamcelermajer/lagtree/main/install.sh | sh
 ```
 
+**Homebrew** (macOS, and Linux on x86_64)
+
+```sh
+brew install Noamcelermajer/tap/lagtree
+```
+
 Both scripts download the archive for your system from the
 [latest release](https://github.com/Noamcelermajer/lagtree/releases/latest), check its SHA-256 sum and
 install one binary for your user only. You can also download an archive yourself, or build from source with

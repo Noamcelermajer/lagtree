@@ -963,12 +963,9 @@ pub(super) fn hint_forms(stall: &StallEvent) -> Vec<String> {
         ],
         StallHint::Mixed => vec![busy],
     };
-    if stall.redraws > 0 {
-        let redraws = format!(
-            "{} in-place redraw{}",
-            stall.redraws,
-            if stall.redraws == 1 { "" } else { "s" }
-        );
+    // A single one is no sign of a progress bar.
+    if stall.redraws > 1 {
+        let redraws = format!("{} in-place redraws", stall.redraws);
         let mut longer: Vec<String> = forms.iter().map(|f| format!("{f}, {redraws}")).collect();
         longer.append(&mut forms);
         longer.push(redraws);
@@ -1805,7 +1802,8 @@ mod tests {
         assert_eq!(hint(1000.0, 400.0, 2), redrawn);
         // A tick or two of CPU time more or less would turn the verdict around.
         assert_eq!(hint(100.0, 80.0, 0), [""; 0]);
-        assert_eq!(hint(100.0, 80.0, 1), ["1 in-place redraw"]);
+        assert_eq!(hint(100.0, 80.0, 1), [""; 0]);
+        assert_eq!(hint(100.0, 80.0, 2), ["2 in-place redraws"]);
 
         // A narrow card shows a shorter form instead of a part of the longest one.
         let mut trace = build_trace();

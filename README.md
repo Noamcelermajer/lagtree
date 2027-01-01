@@ -60,9 +60,9 @@ alone.
 
 <img src="assets/waterfall.svg" alt="Waterfall chart of the processes started by npm run ci" width="900">
 
-Groups of similar workers become one row (`rustc ×32`). In the terminal, such a row is dark where the workers
-used the CPU and light where they waited; the bar of a single process is solid. In the image, blue bars used the
-CPU, and gray bars were mostly idle (under 10% CPU).
+Bars show when a process ran and when it worked: in the image, gray is running and blue is using the CPU; in the
+terminal, `█` is busy and `░` is waiting. So the `npm` and `cmd` wrappers above do not look like the culprit.
+Groups of similar workers become one row (`rustc ×32`).
 
 In the terminal, each row shows the wall time and, if there is room, CPU time (from 80 columns), peak memory
 (from 96) and I/O (from 120). `--json` always has all of them. The image shows the wall time only.
@@ -161,7 +161,7 @@ The report names the method it used, because they are not equally precise.
   complete even if a short process was missed.
 - lagtree shows *that* a process was busy or idle, not *why*. Use a sampling profiler for that next step.
 - A "stall" means no output. The command may have been working hard; the CPU figure tells you which. It comes
-  from samples taken about every 50 ms, as does the shading of grouped rows, so it is rough for very short waits.
+  from samples taken about every 50 ms, as does the shading of the bars, so it is rough for very short waits.
 - On macOS without a pseudo terminal (in CI, in a pipe, or with `--pipe`), a background process is missed if
   its parent exits within about 5 ms of starting it, however long it runs itself.
 - lagtree does not wait for background processes that are still running when the command has exited. What they

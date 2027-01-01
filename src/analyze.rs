@@ -14,7 +14,7 @@ const WORKED_SHARE: f64 = 0.2;
 /// Overlaps that differ by less than this share are ordered by CPU time instead.
 const SIMILAR_SHARE: f64 = 0.05;
 /// Groups that were active for less than this share of a stall did not cause it.
-const NEGLIGIBLE_SHARE: f64 = 0.01;
+const NEGLIGIBLE_SHARE: f64 = 0.05;
 const MAX_CONTRIBUTORS: usize = 4;
 
 /// One row of the waterfall: a process, or several similar ones folded together.

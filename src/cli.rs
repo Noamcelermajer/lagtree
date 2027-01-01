@@ -76,7 +76,7 @@ Runs are named by a trace file, `last`, `last~1` for the run before it, or an id
 
 #[derive(Debug, Args)]
 struct RunArgs {
-    /// Connect the command through pipes, which keeps stdout and stderr apart
+    /// Connect the command through pipes instead of a pseudo terminal
     #[arg(long, conflicts_with = "pty")]
     pipe: bool,
 

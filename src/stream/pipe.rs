@@ -1,4 +1,5 @@
-//! Output handling for pipe mode: stdout and stderr stay separate byte streams.
+//! Output handling for pipe mode: stdout and stderr are separate byte streams, or one if
+//! both go to the same place.
 //!
 //! Nothing the child writes is ever dropped or reordered within a stream. Lines are
 //! buffered until they are complete so that the gutter shows the right delta; very

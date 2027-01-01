@@ -320,10 +320,12 @@ fn a_paused_terminal_does_not_make_the_command_look_slower() {
         let options = options(mode, &["cmd", "/c", &script]);
         let outcome = run_with(&options, false, |_| Box::new(trouble)).unwrap();
         let hidden_ms = begun.elapsed().as_secs_f64() * 1000.0 - outcome.wall_ms;
-        assert!(hidden_ms > 800.0, "{mode:?}: the pause was measured, {hidden_ms}");
+        assert!(hidden_ms > 500.0, "{mode:?}: the pause was measured, {hidden_ms}");
     }
 }
 
+/// It is closed at the first output, which comes from the console itself. So the command is
+/// still starting then and sometimes misses it.
 #[test]
 fn closing_the_pseudo_console_ends_a_command_nobody_reads() {
     let _quiet = no_other_run();

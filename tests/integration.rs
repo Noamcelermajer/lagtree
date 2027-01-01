@@ -285,6 +285,26 @@ fn keeps_stdout_and_stderr_apart() {
 }
 
 /// `lagtree -- x | head` ends like `x | head`.
+/// As in `lagtree -- cmd > log 2>&1`.
+#[test]
+fn a_log_of_both_streams_keeps_their_order() {
+    let s = Sandbox::new("order");
+    let log = s.work().join("log");
+    let file = std::fs::File::create(&log).unwrap();
+    let status = s
+        .command(&["--no-gutter", "--", workload().to_str().unwrap(), "alternate", "200"])
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let log = std::fs::read_to_string(log).unwrap();
+    let got: Vec<&str> = log.lines().take(400).collect();
+    let want: Vec<String> =
+        (0..200).flat_map(|i| [format!("out {i:03}"), format!("err {i:03}")]).collect();
+    assert_eq!(got, want);
+}
+
 #[test]
 fn a_closed_pipe_stops_the_command() {
     let s = Sandbox::new("closed-pipe");

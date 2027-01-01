@@ -73,7 +73,8 @@ pub struct ProcessSpan {
     /// False if the process was still running when the measurement ended.
     pub exited: bool,
     /// False if the system did not let lagtree read the counters of this process, as macOS
-    /// does for processes of other users. CPU time, memory and I/O are 0 then and say nothing.
+    /// does for processes of other users. CPU time, memory and I/O are incomplete
+    /// or 0 then and say nothing.
     pub measured: bool,
 }
 
@@ -103,6 +104,8 @@ pub struct TimedLine {
     pub ts_ms: f64,
     /// Time since the previous line (or since the start for the first one).
     pub delta_ms: f64,
+    /// With pipes, stdout for every line if both streams go to the same place, such as a
+    /// terminal: they share one pipe then, so that their order stays as it was.
     pub stream: StreamKind,
     /// Plain text without escape sequences, cut after 200 characters.
     pub text: String,

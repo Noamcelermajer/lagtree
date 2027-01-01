@@ -18,6 +18,7 @@ use windows_sys::Win32::Foundation::{CompareObjectHandles, FALSE, TRUE};
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+use windows_sys::Win32::System::Threading::TerminateProcess;
 
 use self::collector::{Collector, Job, Running};
 use self::console::InputForwarder;
@@ -36,6 +37,9 @@ pub(crate) use self::console::{enable_vt_output, terminal_size};
 const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 /// Programs in a pseudo console normally end this soon after it was closed.
 const CLOSING: Duration = Duration::from_millis(250);
+/// The command is ended this long after nobody reads its pseudo console any more. Windows
+/// does that after 5 s, but a program that was only just starting can miss the message.
+const CLOSING_MAX: Duration = Duration::from_secs(6);
 
 /// How often the user asked to stop (Ctrl+C, Ctrl+Break).
 static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
@@ -343,6 +347,7 @@ fn wait_for_exit(
     let exit = process::watch_exit(Arc::clone(process));
     let mut interrupts = Interrupts::default();
     let mut forwarded = 0;
+    let mut closed_at = None;
     loop {
         match exit.recv_timeout(TICK) {
             Ok(exited_at) => return exited_at,
@@ -363,6 +368,10 @@ fn wait_for_exit(
         if pump.reader_gone(StreamKind::Pty) {
             // The command and the rest of its tree lose their terminal.
             pty.console.close_in_background();
+            if closed_at.get_or_insert_with(Instant::now).elapsed() > CLOSING_MAX {
+                // SAFETY: the process handle is valid.
+                unsafe { TerminateProcess(process.raw(), STATUS_CONTROL_C_EXIT) };
+            }
         }
     }
 }

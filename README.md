@@ -53,8 +53,8 @@ lagtree -- git clone --depth 1 https://github.com/rust-lang/log
 ### 1. The delay before every line, while it runs
 
 Each line gets the time since the line before it: dim when it was quick, amber from half a second, red from
-two seconds. Colors, progress bars and prompts keep working, and full-screen programs such as `vim` are left
-alone.
+two seconds. Colors, progress bars and prompts keep working, and full-screen programs such as `vim` get
+no delays in front of their rows.
 
 ### 2. A waterfall of every process the command started
 
@@ -156,7 +156,7 @@ The report names the method it used, because they are not equally precise.
 | Method | Job object with completion port | `/proc`, read every 5 ms | `libproc`, read every 5 ms |
 | Finds very short processes | Yes, the system announces each one | Can miss those shorter than about 5 ms | Can miss those shorter than about 5 ms |
 | Start and end times | Exact | Start exact to 10 ms, end to about 5 ms | Start exact, end to about 5 ms |
-| CPU time and peak memory | Exact, at exit | Last reading before exit | Last reading before exit |
+| CPU time and peak memory | Exact, at exit | Last reading before exit | Last reading before exit; unknown for processes of other users, such as `sudo` |
 | I/O | Bytes passed through read and write calls: files and pipes, but hardly any network traffic | Same | Disk only |
 
 - On Linux and macOS the totals for the whole command come from the operating system, so CPU time is

@@ -71,6 +71,13 @@ fn main() -> ExitCode {
             println!("to stdout");
             eprintln!("to stderr");
         }
+        // Lines that only make sense in this order.
+        ["alternate", n] => {
+            for i in 0..number(n) {
+                println!("out {i:03}");
+                eprintln!("err {i:03}");
+            }
+        }
         ["no-newline"] => print!("no newline at the end"),
         // Leaves a process behind that outlives this one and keeps its output open.
         ["leave-behind", ms] => {

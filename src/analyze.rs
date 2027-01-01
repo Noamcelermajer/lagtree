@@ -11,6 +11,8 @@ const FOLD_FROM: usize = 3;
 const WAITED_SHARE: f64 = 0.8;
 /// ...unless it kept a core busy for this share of the time itself.
 const WORKED_SHARE: f64 = 0.2;
+/// A process that used less CPU time than this share of its time was idle.
+const IDLE_SHARE: f64 = 0.1;
 /// Overlaps that differ by less than this share are ordered by CPU time instead.
 const SIMILAR_SHARE: f64 = 0.05;
 /// Groups that were active for less than this share of a stall did not cause it.
@@ -105,16 +107,31 @@ pub fn waterfall(trace: &Trace, collapse: bool, max_lanes: usize) -> Waterfall {
 }
 
 /// One lane for each name over the whole trace, wherever its processes are in the tree.
-pub(crate) fn lanes_by_name(trace: &Trace) -> Vec<Lane> {
+/// The flag says that its processes did next to nothing but wait for their children, as
+/// shells and script runners do.
+pub(crate) fn lanes_by_name(trace: &Trace) -> Vec<(Lane, bool)> {
     if trace.processes.is_empty() {
         return Vec::new();
     }
     let tree = Tree::new(&trace.processes, trace.wall_ms);
+    let children = tree.children();
     let mut all: Vec<usize> = (0..trace.processes.len()).collect();
     tree.sort_by_start(&mut all);
     group_by_name(all, |&i| &tree.labels[i].name)
         .into_iter()
-        .map(|(_, members)| tree.node(&members, 0).lane)
+        .map(|(name, members)| {
+            let lane = tree.node(&members, 0).lane;
+            let mut below: Vec<usize> = members
+                .iter()
+                .flat_map(|&m| children[m].iter().copied())
+                .filter(|&child| tree.labels[child].name != *name)
+                .collect();
+            tree.sort_by_start(&mut below);
+            let below: Vec<(f64, f64)> = below.into_iter().map(|i| tree.spans[i]).collect();
+            let waited = union_ms(&below) >= WAITED_SHARE * lane.busy_ms
+                && lane.cpu_ms < IDLE_SHARE * lane.busy_ms;
+            (lane, waited && !below.is_empty())
+        })
         .collect()
 }
 

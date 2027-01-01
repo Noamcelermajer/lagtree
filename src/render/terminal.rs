@@ -1157,11 +1157,21 @@ fn least_change_ms(diff: &TraceDiff) -> f64 {
     (diff.wall_ms.before.max(diff.wall_ms.after) / 100.0).max(MIN_CHANGE_MS)
 }
 
-/// Groups worth showing. `max == 0` means no limit.
+/// Groups worth showing. `max == 0` means no limit. Wrappers that only waited for the
+/// others would repeat what those say, so they are shown only if nothing else changed.
 pub(super) fn changed_groups(diff: &TraceDiff, max: usize) -> Vec<&GroupDiff> {
     let max = if max == 0 { usize::MAX } else { max };
     let least = least_change_ms(diff);
-    diff.groups.iter().filter(|g| g.busy_ms.change().abs() >= least).take(max).collect()
+    let changed = |waited: bool| {
+        let groups = diff.groups.iter().filter(move |g| g.only_waited == waited);
+        groups.filter(|g| g.busy_ms.change().abs() >= least).take(max).collect::<Vec<_>>()
+    };
+    let workers = changed(false);
+    if workers.is_empty() {
+        changed(true)
+    } else {
+        workers
+    }
 }
 
 pub(super) fn changed_stalls(diff: &TraceDiff, max: usize) -> Vec<&StallDiff> {
@@ -1413,6 +1423,7 @@ pub(super) mod fixtures {
             cpu_ms: Delta::default(),
             peak_rss_bytes: Delta::default(),
             io_bytes: Delta::default(),
+            only_waited: false,
         };
         TraceDiff {
             schema_version: DIFF_SCHEMA_VERSION,
@@ -1918,6 +1929,11 @@ mod tests {
         let mut diff = diff_of("x");
         assert_eq!(changed_groups(&diff, 0).len(), 3);
         assert_eq!(changed_groups(&diff, 2).len(), 2);
+        diff.groups[0].only_waited = true;
+        assert_eq!(changed_groups(&diff, 0).len(), 2);
+        diff.groups.iter_mut().for_each(|g| g.only_waited = true);
+        assert_eq!(changed_groups(&diff, 0).len(), 3);
+        diff.groups.iter_mut().for_each(|g| g.only_waited = false);
         assert_eq!(changed_stalls(&diff, 5).len(), 2);
         assert_eq!(changed_stalls(&diff, 0).len(), 0);
         diff.groups.retain(|g| g.name == "tiny");

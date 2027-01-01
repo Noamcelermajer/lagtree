@@ -69,6 +69,9 @@ pub struct GroupDiff {
     pub cpu_ms: Delta,
     pub peak_rss_bytes: Delta,
     pub io_bytes: Delta,
+    /// The processes did next to nothing but wait for their children, in both traces.
+    /// The reports leave them out, because the children say where the time changed.
+    pub only_waited: bool,
 }
 
 /// Summary of one side.
@@ -246,16 +249,18 @@ fn confidence(before: &Side, after: &Side) -> Confidence {
 }
 
 fn diff_groups(before: &Trace, after: &Trace) -> Vec<GroupDiff> {
-    let mut pairs: BTreeMap<String, [Option<Lane>; 2]> = BTreeMap::new();
+    let mut pairs: BTreeMap<String, [Option<(Lane, bool)>; 2]> = BTreeMap::new();
     for (i, trace) in [before, after].into_iter().enumerate() {
         for lane in lanes_by_name(trace) {
-            let pair = pairs.entry(lane.name.clone()).or_default();
+            let pair = pairs.entry(lane.0.name.clone()).or_default();
             pair[i] = Some(lane);
         }
     }
     let mut groups: Vec<GroupDiff> = pairs
         .into_iter()
         .map(|(name, [before, after])| {
+            let only_waited = before.iter().chain(&after).all(|(_, waited)| *waited);
+            let (before, after) = (before.map(|b| b.0), after.map(|a| a.0));
             let delta = |value: fn(&Lane) -> f64| {
                 Delta::new(before.as_ref().map_or(0.0, value), after.as_ref().map_or(0.0, value))
             };
@@ -267,6 +272,7 @@ fn diff_groups(before: &Trace, after: &Trace) -> Vec<GroupDiff> {
                 cpu_ms: delta(|l| l.cpu_ms),
                 peak_rss_bytes: delta(|l| l.peak_rss_bytes as f64),
                 io_bytes: delta(|l| l.io_bytes as f64),
+                only_waited,
             }
         })
         .collect();
@@ -591,6 +597,33 @@ mod tests {
         assert!((cc.cpu_ms.before - 80.0).abs() < 1e-9);
         assert_eq!(cc.peak_rss_bytes.before, before.processes[2].peak_rss_bytes as f64);
         assert_eq!(cc.io_bytes.before, 5.0 * 300.0 * 1024.0);
+    }
+
+    #[test]
+    fn wrappers_are_recognised() {
+        let idle = |mut p: crate::model::ProcessSpan| {
+            (p.cpu_user_ms, p.cpu_kernel_ms) = (1.0, 0.0);
+            p
+        };
+        let mut before = build_trace();
+        before.processes = vec![
+            idle(span(1, None, "npm", 0.0, 1_000.0)),
+            idle(span(2, Some(1), "sh", 10.0, 990.0)),
+            span(3, Some(2), "cc", 20.0, 980.0),
+            // Waited for something else than its short child.
+            idle(span(4, Some(2), "curl", 20.0, 900.0)),
+            idle(span(5, Some(4), "helper", 30.0, 60.0)),
+        ];
+        let mut after = before.clone();
+        // Here `sh` worked itself.
+        after.processes[1] = span(2, Some(1), "sh", 10.0, 990.0);
+        let waited = |d: &TraceDiff| -> Vec<String> {
+            d.groups.iter().filter(|g| g.only_waited).map(|g| g.name.clone()).collect()
+        };
+        assert_eq!(waited(&diff(&before, &before)), ["npm", "sh"]);
+        assert_eq!(waited(&diff(&before, &after)), ["npm"]);
+        after.processes.clear();
+        assert_eq!(waited(&diff(&before, &after)), ["npm", "sh"]);
     }
 
     #[test]

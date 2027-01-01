@@ -161,6 +161,7 @@ fn sample_diff() -> TraceDiff {
         cpu_ms: Delta::new(before, after),
         peak_rss_bytes: Delta::new(1e6, 1e6),
         io_bytes: Delta::new(1e6, 1e6),
+        only_waited: false,
     };
     let stall = |line: &str, before, after| StallDiff {
         waiting_for: Some(line.into()),

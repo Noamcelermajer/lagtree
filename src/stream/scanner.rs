@@ -61,8 +61,12 @@ pub(super) struct Scanner {
     start: usize,
     /// A sequence that can move the cursor to another row or change other rows was seen.
     pub jumped: bool,
+    /// The same, until the next character is printed.
+    pub landed: bool,
     /// A scroll region is set, so a plain newline can move rows other than the cursor's.
     pub region: bool,
+    /// Automatic wrapping at the right edge is switched off.
+    pub no_wrap: bool,
 }
 
 impl Scanner {
@@ -122,6 +126,11 @@ impl Scanner {
         }
     }
 
+    fn jump(&mut self) {
+        self.jumped = true;
+        self.landed = true;
+    }
+
     fn begin(&mut self) -> Step {
         if self.held.len() > MAX_SEQUENCE {
             self.held.clear();
@@ -153,11 +162,12 @@ impl Scanner {
             b'D' if plain => return Step::Seq(Seq::Alias(b"\n")),
             b'E' if plain => return Step::Seq(Seq::Alias(b"\r\n")),
             b'c' if plain => {
-                self.jumped = true;
+                self.jump();
                 self.region = false;
+                self.no_wrap = false;
                 return Step::Seq(Seq::Reset);
             }
-            b'8' | b'M' => self.jumped = true,
+            b'8' | b'M' => self.jump(),
             _ => {}
         }
         Step::Seq(Seq::Other)
@@ -168,8 +178,7 @@ impl Scanner {
         if matches!(last, b'h' | b'l') {
             return self.classify_mode(last == b'h');
         }
-        // Everything that stays within the cursor's row.
-        if !matches!(
+        let stays_in_row = matches!(
             last,
             b'm' | b'K'
                 | b'C'
@@ -183,10 +192,8 @@ impl Scanner {
                 | b'c'
                 | b'q'
                 | b't'
-        ) {
-            self.jumped = true;
-        }
-        match (last, body) {
+        );
+        let seq = match (last, body) {
             (b'H' | b'f', b"" | b"1" | b";" | b"1;" | b";1" | b"1;1") => Seq::Home,
             (b'K', b"" | b"0" | b"2") => Seq::EraseLine,
             (b'J', b"" | b"0") => Seq::EraseBelow,
@@ -201,7 +208,11 @@ impl Scanner {
                 Seq::Other
             }
             _ => Seq::Other,
+        };
+        if !stays_in_row {
+            self.jump();
         }
+        seq
     }
 
     fn classify_mode(&mut self, on: bool) -> Seq {
@@ -209,18 +220,18 @@ impl Scanner {
         let Some(modes) = body.strip_prefix(b"?") else { return Seq::Other };
         let has = |want: &[u8]| modes.split(|&c| c == b';').any(|m| m == want);
         if has(b"1049") || has(b"1047") || has(b"47") {
-            self.jumped = true;
+            self.jump();
             return if on { Seq::AltEnter } else { Seq::AltLeave };
         }
+        if has(b"7") {
+            self.no_wrap = !on;
+        }
+        let seq = if has(b"9001") { Seq::Win32Input } else { Seq::Other };
         // Origin mode moves the cursor home.
         if has(b"6") {
-            self.jumped = true;
+            self.jump();
         }
-        if has(b"9001") {
-            Seq::Win32Input
-        } else {
-            Seq::Other
-        }
+        seq
     }
 }
 

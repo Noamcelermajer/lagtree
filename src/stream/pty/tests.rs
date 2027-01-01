@@ -388,6 +388,51 @@ fn alternate_screen_is_passed_through_and_not_recorded() {
     assert!(!rig.terminal.parser.screen().contents().contains("vim"));
 }
 
+/// The real terminal is wider than the one the program knows.
+#[test]
+fn full_screen_programs_wrap_where_their_screen_ends() {
+    let full = "x".repeat(INNER);
+    let almost = &full[1..];
+    for text in [
+        format!("\x1b[H{full}next\r\n{full}\r\nend"),
+        format!("\x1b[8;1H{full}{full}y"),
+        // Characters of no width stay with the one before, wide ones need two columns.
+        format!("\x1b[H{full}\u{301}y\r\n{almost}日本"),
+    ] {
+        let mut plain = Terminal::new(INNER as u16, ROWS);
+        plain.parser.process(b"\x1b[?1049h");
+        plain.parser.process(text.as_bytes());
+        for parts in splits(text.as_bytes()) {
+            let mut rig = Rig::new(Display::Live);
+            rig.feed(0.0, b"\x1b[?1049h");
+            parts.iter().for_each(|p| rig.feed(0.0, p));
+            assert_eq!(rig.terminal.rows(), plain.rows(), "{text:?}");
+        }
+    }
+    // Without automatic wrapping the program does not expect a new row.
+    let mut rig = Rig::new(Display::Live);
+    rig.feed(0.0, b"\x1b[?1049h\x1b[?7l");
+    rig.tracker.on_bytes(StreamKind::Pty, 0.0, format!("{full}y").as_bytes());
+    assert_eq!(rig.flush(), format!("{full}y"));
+    let again = format!("\x1b[?7h\x1b[H{full}y");
+    rig.tracker.on_bytes(StreamKind::Pty, 0.0, again.as_bytes());
+    assert!(rig.flush().ends_with(&format!("{full}\r\ny")));
+}
+
+/// Real terminals leave the cursor where it is, and ConPTY relies on that.
+#[test]
+fn a_full_screen_program_starts_at_its_own_cursor() {
+    for (before, cursor) in [("", "\x1b[1;1H"), ("one\r\nab", "\x1b[2;3H")] {
+        let mut rig = Rig::new(Display::Live);
+        rig.feed(0.0, before.as_bytes());
+        rig.tracker.on_bytes(StreamKind::Pty, 0.0, b"\x1b[?1049h\x1b[2JTOP");
+        assert_eq!(rig.flush(), format!("\x1b[?1049h{cursor}\x1b[2JTOP"));
+        assert!(rig.tracker.parser.screen().contents().ends_with("TOP"));
+        let (row, col) = rig.tracker.parser.screen().cursor_position();
+        assert_eq!(format!("\x1b[{};{}H", row + 1, col - 2), cursor);
+    }
+}
+
 #[test]
 fn resetting_the_terminal_leaves_the_alternate_screen() {
     let text = b"before\r\n\x1b[?1049h\x1b[HEDITOR\x1bcafter\r\n";
@@ -516,6 +561,302 @@ fn a_line_printed_over_a_wrapped_one_does_not_continue() {
     }
 }
 
+fn conpty_rig() -> Rig {
+    let mut rig = Rig::new(Display::Live);
+    rig.tracker.conpty = true;
+    rig
+}
+
+/// ConPTY erases the progress pane of PowerShell with blanks that wrap over several rows.
+#[test]
+fn lines_printed_over_a_run_of_blanks_stay_separate() {
+    let erase = format!("\x1b[2;1H{}\x1b[2;1H", " ".repeat(INNER * 3));
+    let long = "l".repeat(INNER - 5);
+    for first in ["first", &long] {
+        let printed = format!("{first}\r\n");
+        let writes = [
+            (0.0, "head\r\n"),
+            (500.0, &erase),
+            (1_000.0, &printed),
+            (2_000.0, "second\r\n"),
+            (3_000.0, "third\r\n"),
+        ];
+        let want = [
+            line("head", 0.0, 0.0),
+            line(first, 1_000.0, 1_000.0),
+            line("second", 2_000.0, 1_000.0),
+            line("third", 3_000.0, 1_000.0),
+        ];
+        assert_eq!(timed(&mut conpty_rig(), &writes), want);
+    }
+}
+
+#[test]
+fn colours_go_on_after_a_run_of_blanks() {
+    let erase = format!("\x1b[2;1H{}\x1b[31m\x1b[2;1H", " ".repeat(INNER * 3));
+    let mut rig = Rig::new(Display::Live);
+    rig.feed(0.0, format!("head\r\n{erase}red\r\nstill red\r\n").as_bytes());
+    let cell = |row| rig.terminal.parser.screen().cell(row, GUTTER_WIDTH).unwrap();
+    assert_eq!([1, 2].map(|row| cell(row).fgcolor()), [vt100::Color::Idx(1); 2]);
+}
+
+#[test]
+fn a_frame_that_arrives_in_pieces_is_one_line() {
+    let old = format!("{}the old tail", "a".repeat(INNER));
+    let new = format!("{}new", "b".repeat(INNER));
+    let blanks = " ".repeat(INNER);
+    let writes = [
+        (100.0, &old[..]),
+        (200.0, &format!("\x1b[A\r{blanks}\r\n       ")),
+        (200.0, &format!("     \r\x1b[A{new}\r\n")),
+    ];
+    assert_eq!(timed(&mut conpty_rig(), &writes), [line(&new, 200.0, 200.0)]);
+}
+
+/// Coloured cells from the third row on, as PowerShell shows its progress.
+fn pane() -> String {
+    let rows = ["", " Expand-Archive", "  [ooo   ]"].map(|text| format!("{text:INNER$}"));
+    format!("\x1b[?25l\x1b[93;46m\x1b[3;1H{}\x1b[m", rows.concat())
+}
+
+/// What was under the pane comes back in one go, with blanks up to the edge.
+fn uncovered(colour: &str, lines: &[&str]) -> String {
+    let (last, covered) = lines.split_last().unwrap();
+    let covered: String = covered.iter().map(|text| format!("{text:INNER$}")).collect();
+    let rest = " ".repeat(INNER * (3 - lines.len()));
+    let end = lines.len() + 3;
+    format!("{colour}\x1b[3;1H{covered}{last}\x1b[m\x1b[K\r\n{rest}\x1b[{end};1H")
+}
+
+#[test]
+fn lines_under_a_progress_pane_keep_their_end_and_their_time() {
+    // The last one reaches almost to the edge.
+    let long = "c".repeat(INNER - 5);
+    for (checked, colour) in [("checked", ""), (&long, ""), ("checked", "\x1b[38;5;10m")] {
+        let pane = pane();
+        let covered = format!("{pane}\x1b[5;1H");
+        let printed = format!("{checked}\r\n");
+        let uncovered = uncovered(colour, &["checking", checked, "expanded"]);
+        let writes = [
+            (100.0, "one\r\ntwo\r\n"),
+            (1_100.0, "checking\r\n"),
+            (3_100.0, &printed),
+            (3_500.0, &covered),
+            (4_000.0, &covered),
+            (9_000.0, &uncovered),
+            (10_000.0, "configured\r\n"),
+        ];
+        let want = [
+            line("one", 100.0, 100.0),
+            line("two", 100.0, 0.0),
+            line("checking", 1_100.0, 1_000.0),
+            line(checked, 3_100.0, 2_000.0),
+            line("expanded", 9_000.0, 5_900.0),
+            line("configured", 10_000.0, 1_000.0),
+        ];
+        let mut rig = conpty_rig();
+        assert_eq!(timed(&mut rig, &writes), want);
+        assert_eq!(rig.terminal.rows()[3], format!(" +2.00s │ {checked}"));
+
+        // The newline can arrive together with the pane.
+        let writes = [writes[0], writes[1], (3_100.0, checked), writes[3], writes[5], writes[6]];
+        assert_eq!(timed(&mut conpty_rig(), &writes), want);
+    }
+}
+
+/// The first row of the pane is blank, so the line seems to go on in the second one.
+#[test]
+fn a_line_under_the_top_of_a_progress_pane_keeps_its_time() {
+    let covered = format!("{}\x1b[6;1H", pane());
+    let uncovered = uncovered("", &["checked", "expanded"]);
+    // The frame can also begin above the pane.
+    let from_above = uncovered.replacen("\x1b[3;1H", "\x1b[2;1Htwo\r\n", 1);
+    for uncovered in [uncovered, from_above] {
+        let writes = [
+            (100.0, "one\r\ntwo\r\n"),
+            (1_100.0, "checked\r\n"),
+            (1_500.0, &covered),
+            (3_980.0, &covered),
+            (4_000.0, &uncovered),
+            (5_000.0, "configured\r\n"),
+        ];
+        let want = [
+            line("one", 100.0, 100.0),
+            line("two", 100.0, 0.0),
+            line("checked", 1_100.0, 1_000.0),
+            line("expanded", 4_000.0, 2_900.0),
+            line("configured", 5_000.0, 1_000.0),
+        ];
+        assert_eq!(timed(&mut conpty_rig(), &writes), want);
+    }
+}
+
+/// Tables, and the mark under an error in a long line.
+#[test]
+fn printed_lines_can_have_many_blanks_at_the_edge() {
+    let table = format!("{:<1$}Up", "web-frontend", INNER + 15);
+    let mark = format!("{:>1$}", "^", INNER * 2 + 7);
+    let text = format!("{table}\r\n{mark}\r\nend\r\n");
+    for begin in [
+        "",
+        // ConPTY begins with this.
+        "\x1b[2J\x1b[H",
+        // Where it is printed, or right above, a spinner was.
+        "one\r\nspinner\x1b[2;1H\x1b[K",
+        "one\r\nspinner\x1b[2;1Hbuilt  \r\n",
+    ] {
+        for conpty in [true, false] {
+            let mut rig = Rig::new(Display::Live);
+            rig.tracker.conpty = conpty;
+            rig.feed(0.0, format!("{begin}{text}").as_bytes());
+            let lines = rig.finish(0.0);
+            assert_eq!(texts(&lines)[lines.len() - 3..], [&table, &mark, "end"], "{begin:?}");
+        }
+    }
+}
+
+/// The end of a line is known by its row, also if that has moved up since.
+#[test]
+fn a_line_that_is_painted_again_after_scrolling_keeps_its_end() {
+    let long = "l".repeat(INNER - 5);
+    let again = format!("\x1b[{ROWS};1H\r\n\x1b[2;1H{long:INNER$}new\x1b[K\r\n");
+    for parts in splits(again.as_bytes()) {
+        let mut rig = conpty_rig();
+        rig.feed(0.0, format!("one\r\ntwo\r\n{long}\r\n").as_bytes());
+        parts.iter().for_each(|p| rig.feed(10.0, p));
+        assert_eq!(texts(&rig.finish(20.0)), ["one", "two", &long, "new"]);
+    }
+}
+
+/// Lines that the pane has hidden are seen for the first time when it goes away.
+#[test]
+fn hidden_lines_are_painted_in_one_go() {
+    let pane = pane() + "\x1b[H";
+    for colour in ["", "\x1b[38;5;10m"] {
+        let uncovered = uncovered(colour, &["three", "four"]);
+        let writes = [
+            (400.0, &pane[..]),
+            (1_400.0, "one\r\n"),
+            (2_400.0, "two\r\n"),
+            (4_400.0, &uncovered),
+            (5_400.0, "five\r\n"),
+        ];
+        let want = [
+            line("one", 1_400.0, 1_400.0),
+            line("two", 2_400.0, 1_000.0),
+            line("three", 4_400.0, 2_000.0),
+            line("four", 4_400.0, 0.0),
+            line("five", 5_400.0, 1_000.0),
+        ];
+        assert_eq!(timed(&mut conpty_rig(), &writes), want);
+    }
+}
+
+#[test]
+fn rows_above_a_progress_pane_are_no_lines_yet() {
+    let erase = "\x1b[4;1H\x1b[K\r\n\x1b[K\x1b[H";
+    let end = [(3_000.0, "first\r\n"), (4_000.0, "second\r\n"), (6_000.0, "third\r\n")];
+    let want = [
+        line("first", 3_000.0, 3_000.0),
+        line("second", 4_000.0, 1_000.0),
+        line("third", 6_000.0, 2_000.0),
+    ];
+    let writes = [&[(50.0, "\x1b[4;1HWorking\r\n10%\x1b[H"), (2_000.0, erase)], &end[..]].concat();
+    assert_eq!(timed(&mut conpty_rig(), &writes), want);
+
+    // If the cursor is seen below the pane, the text of the pane is a line. The rows above
+    // are none, whether they are blank or coloured.
+    for begin in ["\x1b[4;1HWorking\r\n10%", "\x1b[44m\x1b[3;1H   \x1b[m\r\nWorking\r\n10%"] {
+        let erase = format!("\x1b[3;1H\x1b[K{erase}");
+        let writes = [&[(50.0, begin), (51.0, "\x1b[H"), (2_000.0, &erase)], &end[..]].concat();
+        let lines = timed(&mut conpty_rig(), &writes);
+        assert_eq!(lines[0], line("Working", 50.0, 50.0));
+        let first = line("first", 3_000.0, 2_950.0);
+        assert_eq!(lines[1..], [first, want[1].clone(), want[2].clone()]);
+    }
+}
+
+/// ConPTY leaves out the newline after a full row if it was not written together with it.
+#[test]
+fn a_full_row_ends_with_a_pause() {
+    let full = "=".repeat(INNER);
+    let writes = [
+        (100.0, &full[..]),
+        (1_100.0, "title\r\n"),
+        (2_100.0, &full),
+        (3_100.0, "\x1b[32mend\r\n"),
+    ];
+    let want = [
+        line(&full, 100.0, 100.0),
+        line("title", 1_100.0, 1_000.0),
+        line(&full, 2_100.0, 1_000.0),
+        line("end", 3_100.0, 1_000.0),
+    ];
+    let mut rig = conpty_rig();
+    assert_eq!(timed(&mut rig, &writes), want);
+    assert_eq!(rig.text_rows(), [&full, "title", &full, "end"]);
+
+    // Without a pause it is one line, and so are dots and typed text.
+    let writes = [(100.0, &full[..]), (110.0, "title\r\n")];
+    assert_eq!(timed(&mut conpty_rig(), &writes), [line(&format!("{full}title"), 110.0, 110.0)]);
+    for dot_ms in [
+        |_| 80.0,
+        // Some tests take longer than others.
+        |i| if i % 3 == 0 { 60.0 } else { 1.0 },
+        |i| if i == INNER { 60.0 } else { 2.0 },
+    ] {
+        let mut rig = conpty_rig();
+        let mut now_ms = 0.0;
+        for i in 0..INNER + 5 {
+            now_ms += dot_ms(i);
+            rig.feed(now_ms, b".");
+        }
+        assert_eq!(texts(&rig.finish(1e5)), [".".repeat(INNER + 5)]);
+    }
+    // Two columns for each character.
+    let wide = "漢".repeat(INNER / 2);
+    let writes = [(100.0, &wide[..]), (1_100.0, "title\r\n")];
+    let want = [line(&wide, 100.0, 100.0), line("title", 1_100.0, 1_000.0)];
+    assert_eq!(timed(&mut conpty_rig(), &writes), want);
+    // Everybody else passes on the newline.
+    let mut rig = Rig::new(Display::Live);
+    rig.tracker.conpty = false;
+    let writes = [(100.0, &full[..]), (1_100.0, "title\r\n")];
+    assert_eq!(timed(&mut rig, &writes).len(), 1);
+}
+
+/// A wide character does not fit into the last column, and ConPTY puts a blank there.
+#[test]
+fn a_blank_before_a_wide_character_is_not_recorded() {
+    let begin = "x".repeat(INNER - 1);
+    let (lines, _) = run_split(format!("{begin} 漢字\r\n{begin} ab\r\n").as_bytes());
+    assert_eq!(lines, [format!("{begin}漢字"), format!("{begin} ab")]);
+    // The same if the line scrolls off before it is complete.
+    let wide = "漢".repeat(INNER / 2);
+    let (lines, _) = run_split(format!("{begin} {}\r\nend\r\n", wide.repeat(9)).as_bytes());
+    assert!(!lines[0].contains(' '), "{lines:?}");
+}
+
+/// The blank is somewhere else when the line has another layout.
+#[test]
+fn a_line_with_wide_characters_keeps_its_beginning_after_a_resize() {
+    let wide = "漢字".repeat(8);
+    let text = format!("BEGIN {} {wide}", "x".repeat(INNER - 7));
+    let short: Vec<String> = (0..5).map(|i| format!("line {i}")).collect();
+    let before = format!("{text}\r\n{}\r\n", short.join("\r\n"));
+    // In 29 columns the line takes three rows, and the first one is gone.
+    let middle = format!("{} {}", "x".repeat(10), "漢字漢字漢字漢字漢");
+    let rest = "字漢字漢字漢字";
+    let rows: Vec<&str> =
+        [&middle[..], rest].into_iter().chain(short.iter().map(String::as_str)).collect();
+    let frame = repaint(ROWS, &rows, (7, 0)).replace("\x1b[K\r\n字", "字");
+    let steps = [(Some((29, ROWS)), format!("{frame}end\r\n"))];
+    let record = text.replace(" 漢", "漢");
+    let want: Vec<&str> =
+        [&record[..]].into_iter().chain(short.iter().map(String::as_str)).chain(["end"]).collect();
+    check_resizes(&before, &steps, &want);
+}
+
 #[test]
 fn a_line_can_wrap_between_blanks_and_colours() {
     let row = format!("{}image:latest", "c".repeat(INNER - 2) + "     ");
@@ -626,6 +967,32 @@ fn bells_and_titles_reach_the_terminal() {
         assert_eq!(title, usize::from(!conpty));
         assert_eq!(out.replace("\x1b]2;my title\x07", "").matches('\x07').count(), 1);
     }
+}
+
+/// ConPTY does not notice that leaving the alternate screen undoes the jump of `CSI r`.
+#[test]
+fn a_scroll_region_is_only_reset_if_there_is_one() {
+    for (region, want) in [("", false), ("\x1b[2;5r", true), ("\x1b[2;5r\x1b[r", false)] {
+        let mut rig = Rig::new(Display::Live);
+        rig.feed(0.0, format!("one\r\n\x1b[?1049h{region}UI").as_bytes());
+        rig.tracker.on_bytes(StreamKind::Pty, 0.0, b"\x1b[?1049l");
+        assert_eq!(rig.flush().contains("\x1b[r"), want);
+    }
+}
+
+/// The title is passed on while a full-screen program runs, so its old one is as well.
+#[test]
+fn a_title_is_restored_after_a_full_screen_program() {
+    let mut rig = conpty_rig();
+    let mut titles = |text: &str| {
+        rig.tracker.on_bytes(StreamKind::Pty, 0.0, text.as_bytes());
+        rig.flush().matches("\x1b]2;").count()
+    };
+    assert_eq!(titles("\x1b]0;program.exe\x07a\r\n\x1b[?1049hUI\x1b[?1049l"), 0);
+    assert_eq!(titles("\x1b]0;program.exe\x07b\r\n"), 0);
+    titles("\x1b[?1049h\x1b]0;INSIDE\x07UI\x1b[?1049l");
+    assert_eq!(titles("\x1b]0;orig\x07c\r\n"), 1);
+    assert_eq!(titles("\x1b]0;program.exe\x07d\r\n"), 0);
 }
 
 /// Many programs leave the alternate screen first and reset the rest afterwards.
@@ -925,6 +1292,45 @@ fn every_resize_of_several_is_recognised() {
     let second = repaint(6, &["two", "three", "four"], (3, 0)) + "five\r\n";
     let steps = [(Some((60, 8)), first), (Some((24, 6)), second)];
     check_resizes("one\r\ntwo\r\n", &steps, &["one", "two", "three", "four", "five"]);
+}
+
+/// ConPTY answers two resizes one after the other, even if the second one comes first.
+#[test]
+fn each_repaint_has_the_size_it_answers() {
+    let long = |n: usize| format!("{n} {}", "abcdefg ".repeat(4)).trim_end().to_string();
+    let lines: Vec<String> = (0..6).map(long).collect();
+    let before: String = lines[..5].iter().map(|l| format!("{l}\r\n")).collect();
+    // In 20 columns every line takes two rows.
+    let parts: Vec<&str> = lines[..5].iter().flat_map(|l| [&l[..20], &l[20..]]).collect();
+    let first = repaint(12, &parts, (10, 0));
+    let first = lines[..5]
+        .iter()
+        .fold(first, |f, l| f.replace(&format!("{}\x1b[K\r\n{}", &l[..20], &l[20..]), l));
+    let all: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let second = repaint(7, &all, (6, 0));
+    let steps = [
+        (Some((20, 12)), String::new()),
+        (Some((60, 7)), format!("{first}{}\r\n{second}end\r\n", lines[5])),
+    ];
+    let want: Vec<&str> = all.iter().copied().chain(["end"]).collect();
+    check_resizes(&before, &steps, &want);
+}
+
+/// The first screen of a ConPTY leaves the cursor at the top, so the repaint after it does
+/// not begin with sending it there.
+#[test]
+fn a_repaint_can_begin_without_moving_the_cursor() {
+    let first = format!("\x1b[?25l\x1b[2J\x1b[m\x1b[H{}\x1b[H\x1b[?25h", "\r\n".repeat(5));
+    let second = repaint(14, &[], (0, 0)).replace("\x1b[H", "") + "one\r\ntwo\r\n";
+    let sizes = [Some((30, 6)), Some((40, 14))];
+    for (between, after) in [(None, sizes[1]), (sizes[1], None)] {
+        let steps = [(sizes[0], String::new()), (between, first.clone()), (after, second.clone())];
+        check_resizes("", &steps, &["one", "two"]);
+    }
+    // Erasing the first row does not begin another repaint if one has just begun.
+    let both = repaint(14, &[], (0, 0)) + &repaint(6, &[], (0, 0)) + "one\r\ntwo\r\n";
+    let steps = [(sizes[1], String::new()), (sizes[0], both)];
+    check_resizes("", &steps, &["one", "two"]);
 }
 
 #[test]

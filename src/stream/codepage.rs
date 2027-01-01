@@ -90,12 +90,34 @@ pub(super) use system::console_code_page;
 
 #[cfg(windows)]
 mod system {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
     use windows_sys::Win32::Globalization::{IsDBCSLeadByteEx, MultiByteToWideChar};
     use windows_sys::Win32::System::Console::GetConsoleOutputCP;
 
+    /// An answer and when it was given.
+    pub type Answer = Cell<Option<(Instant, u32)>>;
+
+    /// Another process has to answer this question, which takes too long to ask it for every line.
+    const MAX_AGE: Duration = Duration::from_millis(50);
+
     pub fn console_code_page() -> u32 {
+        thread_local!(static LAST: Answer = const { Cell::new(None) });
         // SAFETY: takes no arguments and returns 0 without a console.
-        unsafe { GetConsoleOutputCP() }
+        LAST.with(|last| recent(last, Instant::now(), || unsafe { GetConsoleOutputCP() }))
+    }
+
+    /// The last answer, or a new one if that is too old.
+    pub fn recent(last: &Answer, now: Instant, ask: impl FnOnce() -> u32) -> u32 {
+        match last.get() {
+            Some((at, code_page)) if now.duration_since(at) < MAX_AGE => code_page,
+            _ => {
+                let code_page = ask();
+                last.set(Some((now, code_page)));
+                code_page
+            }
+        }
     }
 
     pub fn is_lead_byte(byte: u8, code_page: u32) -> bool {
@@ -160,6 +182,23 @@ mod tests {
         for code_page in [(|| 65001) as CodePage, || 0] {
             check(b"caf\xe9 ok\n\xff", code_page, "caf\u{fffd} ok\n\u{fffd}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_console_is_not_asked_for_every_line() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let (last, asked) = (Cell::new(None), Cell::new(0));
+        let start = Instant::now();
+        let at = |ms: u64| {
+            system::recent(&last, start + Duration::from_millis(ms), || {
+                asked.set(asked.get() + 1);
+                asked.get()
+            })
+        };
+        assert_eq!([0, 1, 49, 50, 99, 100].map(at), [1, 1, 1, 2, 2, 3]);
     }
 
     #[cfg(windows)]

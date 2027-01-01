@@ -16,14 +16,20 @@ pub(super) struct KnownLine {
 
 impl KnownLine {
     pub fn is(&self, text: &str) -> bool {
-        self.text.trim_end() == text.trim_end()
+        backwards(&self.text).eq(backwards(text))
     }
 
     /// `text` is what is left of this line after its beginning scrolled off.
     pub fn ends_with(&self, text: &str) -> bool {
-        let text = text.trim_end();
-        !text.is_empty() && self.text.trim_end().ends_with(text)
+        let mut own = backwards(&self.text);
+        !text.trim_end().is_empty() && backwards(text).all(|c| own.next() == Some(c))
     }
+}
+
+/// The characters from the last one on, without blanks: a wide character that does not fit
+/// into a row leaves one, at another place in each layout.
+fn backwards(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().rev().filter(|&c| c != ' ')
 }
 
 /// How many of `lines` are known already. They are the last ones of `known`, and the

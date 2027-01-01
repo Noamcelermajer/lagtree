@@ -2,6 +2,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -86,13 +87,16 @@ impl System {
 /// # Safety
 ///
 /// `T` must be the plain C struct that belongs to `flavor`.
-unsafe fn pid_info<T: Copy>(pid: c_int, flavor: c_int) -> Option<T> {
+unsafe fn pid_info<T: Copy>(pid: c_int, flavor: c_int) -> io::Result<T> {
     let mut info = MaybeUninit::<T>::zeroed();
     let size = size_of::<T>() as c_int;
     // SAFETY: the buffer is writable for `size` bytes.
     let written = unsafe { libc::proc_pidinfo(pid, flavor, 0, info.as_mut_ptr().cast(), size) };
+    if written != size {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: completely written, and zeroed before that.
-    (written == size).then(|| unsafe { info.assume_init() })
+    Ok(unsafe { info.assume_init() })
 }
 
 fn resource_usage(pid: c_int) -> Option<libc::rusage_info_v2> {
@@ -132,8 +136,9 @@ impl ProcessSource for System {
         let pid = c_int::try_from(pid).ok()?;
         // SAFETY: struct and flavor belong together. Zombies are not found.
         let info = unsafe { pid_info::<libc::proc_taskallinfo>(pid, libc::PROC_PIDTASKALLINFO) };
-        let Some(libc::proc_taskallinfo { pbsd, ptinfo }) = info else {
-            return sample_foreign(pid, last);
+        let libc::proc_taskallinfo { pbsd, ptinfo } = match info {
+            Ok(info) => info,
+            Err(e) => return sample_without_counters(pid, last, is_refusal(&e)),
         };
         let usage = resource_usage(pid);
         let comm = c_string(&pbsd.pbi_comm);
@@ -154,6 +159,7 @@ impl ProcessSource for System {
             io_bytes: usage.map(|u| u.ri_diskio_bytesread.saturating_add(u.ri_diskio_byteswritten)),
             faults: 0,
             threads: 1,
+            refused: false,
         })
     }
 
@@ -184,13 +190,20 @@ impl ProcessSource for System {
     }
 }
 
+/// Only processes of other users are kept secret. Anything else is wrong with our own ones,
+/// above all that they exit.
+fn is_refusal(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EPERM)
+}
+
 /// What is known about processes of other users, such as `sudo`: no counters, and no start
-/// time either, so for these a recycled PID would go unnoticed.
-fn sample_foreign(pid: c_int, last: Option<&Sample>) -> Option<Sample> {
+/// time either, so for these a recycled PID would go unnoticed. Our own processes end up
+/// here as well while they exit, but then the counters were not `refused`.
+fn sample_without_counters(pid: c_int, last: Option<&Sample>, refused: bool) -> Option<Sample> {
     // SAFETY: struct and flavor belong together.
-    let info = unsafe { pid_info::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO) }?;
+    let info = unsafe { pid_info::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO) };
+    let info = info.ok()?;
     let comm = c_string(&info.pbsi_comm);
-    // Our own processes end up here as well while they exit.
     let image = match last {
         Some(last) if last.comm == comm => last.image,
         _ => image([0; 16], &comm, info.pbsi_flags),
@@ -202,6 +215,7 @@ fn sample_foreign(pid: c_int, last: Option<&Sample>) -> Option<Sample> {
         comm,
         exited: info.pbsi_status == libc::SZOMB,
         threads: 1,
+        refused,
         ..Sample::default()
     })
 }

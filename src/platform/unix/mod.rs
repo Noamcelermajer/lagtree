@@ -7,7 +7,7 @@ mod poller;
 mod pty;
 mod signals;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod tree;
 
 #[cfg(target_os = "linux")]
@@ -22,19 +22,21 @@ use macos as system;
 use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use self::command::Target;
+use self::command::{Target, Wiring};
 use self::poll::StopSignal;
 use self::poller::{Poller, Scanned};
 use self::pty::{InputForwarder, Master, Pty};
 use self::signals::{Interrupts, SignalGuard};
 use self::system::System;
 use self::tree::{RootExit, Tree};
-use super::left_running_warning;
 use super::pump::{Host, Inlet, Pump, TICK};
+use super::{left_running_warning, wants_one_pipe};
 use crate::label;
 use crate::model::{IoMode, ProcessSpan, RawRunOutcome, RunOptions, StreamKind};
 use crate::stream::{inner_cols, make_handler, OutputHandler};
@@ -55,12 +57,28 @@ pub(crate) fn terminal_size() -> Option<(u16, u16)> {
 }
 
 pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
-    run_with(opts, |mode| make_handler(opts, mode))
+    run_with(opts, wants_one_pipe(opts), |mode| make_handler(opts, mode))
 }
 
-/// `handler` is told the I/O mode that is actually used.
+/// Whether lagtree's own stdout and stderr lead to the same file, pipe or terminal.
+pub(crate) fn stdout_is_stderr() -> bool {
+    let out = file_id(&io::stdout());
+    out.is_some() && out == file_id(&io::stderr())
+}
+
+/// Device and inode of a file, which tell it apart from all others.
+fn file_id(of: &impl AsFd) -> Option<(u64, u64)> {
+    let file = File::from(of.as_fd().try_clone_to_owned().ok()?);
+    let id = file.metadata().map(|m| (m.dev(), m.ino())).ok()?;
+    // macOS does not number network sockets.
+    Some(id).filter(|&(_, inode)| inode != 0)
+}
+
+/// `one_pipe` is for stdout and stderr in pipe mode, `handler` is told the I/O mode that is
+/// actually used.
 fn run_with(
     opts: &RunOptions,
+    one_pipe: bool,
     handler: impl FnOnce(IoMode) -> Box<dyn OutputHandler>,
 ) -> io::Result<RawRunOutcome> {
     let _one_run = ONE_RUN.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,7 +91,8 @@ fn run_with(
     let _signals = SignalGuard::install();
 
     let start = Instant::now();
-    let started = target.start(pty.as_mut(), opts.null_stdin)?;
+    let wiring = Wiring { null_stdin: opts.null_stdin, one_pipe };
+    let started = target.start(pty.as_mut(), wiring)?;
     system.set_root(started.pid, start, pty.is_some());
     let program = target.program.to_string_lossy();
     let tree = Tree::new(system, started.pid, std::process::id(), &program, &target.args);
@@ -126,6 +145,7 @@ fn run_with(
     // Only now, because until it is collected nobody else can get its PID.
     let exit = collect_exit(run.pid)?;
     let processes = run.poller.finish(wall_ms, &exit);
+    warnings.extend(unmeasured_warning(&processes));
     if io_mode == IoMode::Pty && !interrupted && !pump.reader_gone(StreamKind::Pty) {
         warnings.extend(hung_up_warning(&processes, wall_ms));
     }
@@ -303,6 +323,17 @@ impl Running {
         self.poller.scan();
         self.poller.left_running() == 0
     }
+}
+
+fn unmeasured_warning(processes: &[ProcessSpan]) -> Option<String> {
+    let (noun, pronoun) = match processes.iter().filter(|p| !p.measured).count() {
+        0 => return None,
+        1 => ("1 process of another user".to_string(), "its"),
+        n => (format!("{n} processes of other users"), "their"),
+    };
+    Some(format!(
+        "the system does not show what {noun} used: {pronoun} CPU time, memory and I/O are unknown"
+    ))
 }
 
 /// Processes that lost their terminal because the command, which led its session, exited.

@@ -16,11 +16,14 @@ use super::tree::{ProcessSource, Tree};
 use super::*;
 use crate::stream::RecordedOutput;
 
+/// There is never a process with this number. 0 would not do: on macOS that is the kernel,
+/// and all others descend from it.
+const NO_PID: u32 = u32::MAX >> 1;
 const MODES: [IoMode; 2] = [IoMode::Pipe, IoMode::Pty];
 
 /// Keeps other tests from starting processes meanwhile. A process started at the wrong
 /// moment would inherit descriptors that are not marked close-on-exec yet.
-pub(super) fn no_other_run() -> MutexGuard<'static, ()> {
+pub(in crate::platform) fn no_other_run() -> MutexGuard<'static, ()> {
     ONE_RUN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -175,6 +178,17 @@ fn pipes_keep_streams_apart() {
 }
 
 #[test]
+fn one_pipe_keeps_the_order() {
+    let script = "i=0; while [ $i -lt 200 ]; do echo out $i; echo err $i >&2; i=$((i+1)); done";
+    let options = options(&["sh", "-c", script], IoMode::Pipe);
+    let o = run_with(&options, true, |mode| make_handler(&options, mode)).unwrap();
+    let expected: Vec<String> =
+        (0..200).flat_map(|i| [format!("out {i}"), format!("err {i}")]).collect();
+    assert_eq!(texts(&o), expected);
+    assert!(o.lines.iter().all(|l| l.stream == StreamKind::Stdout));
+}
+
+#[test]
 fn pty_is_a_controlling_terminal_of_the_right_size() {
     let o = shell("test -t 1 && test -t 2 && stty size </dev/tty", IoMode::Pty);
     assert_eq!((o.exit_code, texts(&o)), (0, vec!["33 90"]));
@@ -232,7 +246,7 @@ impl OutputHandler for Trouble {
 }
 
 fn shell_with(trouble: Trouble, script: &str, mode: IoMode) -> RawRunOutcome {
-    run_with(&options(&["sh", "-c", script], mode), |_| Box::new(trouble)).unwrap()
+    run_with(&options(&["sh", "-c", script], mode), false, |_| Box::new(trouble)).unwrap()
 }
 
 #[test]
@@ -297,7 +311,7 @@ fn stopping_a_reader_closes_its_descriptor() {
     let (theirs, ours) = UnixStream::pair().unwrap();
     let mut command = File::from(OwnedFd::from(theirs));
     let (stopper, stop) = poll::stop_pair().unwrap();
-    let tree = Tree::new(System::prepare(), 0, 0, "", &[]);
+    let tree = Tree::new(System::prepare(), NO_PID, 0, "", &[]);
     let scanned = Poller::start(tree, Instant::now()).scanned();
     let opts = options(&[], IoMode::Pipe);
     let display = Display { opts, scanned, master: None, stop: stop.clone() };
@@ -318,7 +332,8 @@ fn stopping_a_reader_closes_its_descriptor() {
 #[test]
 fn the_display_does_not_keep_the_tree_alive() {
     let _quiet = no_other_run();
-    let poller = Poller::start(Tree::new(System::prepare(), 0, 0, "", &[]), Instant::now());
+    let poller = Poller::start(Tree::new(System::prepare(), NO_PID, 0, "", &[]), Instant::now());
+    poller.scan();
     let scanned = poller.scanned();
     assert_eq!(scanned.with_active(|active| active.count()), Some(1));
     drop(poller);
@@ -406,7 +421,7 @@ fn work_after_the_exit_does_not_count() {
 #[test]
 fn hang_ups_count_only_around_the_exit() {
     let process = |end_ms, exit_code| {
-        let mut tree = Tree::new(System::prepare(), 0, 0, "", &[]);
+        let mut tree = Tree::new(System::prepare(), NO_PID, 0, "", &[]);
         let exit = RootExit { code: exit_code, ..RootExit::default() };
         tree.finish(end_ms, &exit).remove(0)
     };
@@ -417,6 +432,32 @@ fn hang_ups_count_only_around_the_exit() {
     let warning = hung_up_warning(&all, 1000.0).unwrap();
     assert!(warning.starts_with("1 background process ended together"), "{warning}");
     assert_eq!(hung_up_warning(&all[..1], 1000.0), None);
+}
+
+#[test]
+fn processes_with_secret_counters_are_mentioned() {
+    let _quiet = no_other_run();
+    let process = |measured| {
+        let mut tree = Tree::new(System::prepare(), NO_PID, 0, "", &[]);
+        ProcessSpan { measured, ..tree.finish(1.0, &RootExit::default()).remove(0) }
+    };
+    let warning = |secret| {
+        let hidden = (0..secret).map(|_| process(false));
+        unmeasured_warning(&hidden.chain([process(true)]).collect::<Vec<_>>())
+    };
+    assert_eq!(warning(0), None);
+    assert!(warning(1).unwrap().contains("what 1 process of another user used: its CPU"));
+    assert!(warning(3).unwrap().contains("what 3 processes of other users used: their CPU"));
+}
+
+/// The first process belongs to root.
+#[cfg(target_os = "macos")]
+#[test]
+fn counters_of_other_users_are_secret() {
+    // SAFETY: plain query.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let first = System::prepare().sample(1, None).unwrap();
+    assert_eq!((first.comm.as_str(), first.exited, first.refused), ("launchd", false, !is_root));
 }
 
 #[cfg(target_os = "linux")]
@@ -525,7 +566,7 @@ fn sampling_this_process() {
     let cpu_before = process_time();
     let sample = system.sample(pid, None).unwrap();
     let cpu_after = process_time();
-    assert!(!sample.exited && sample.image.is_some());
+    assert!(!sample.exited && !sample.refused && sample.image.is_some());
     // SAFETY: plain query.
     assert_eq!(sample.ppid, unsafe { libc::getppid() } as u32);
     let cpu_ms = sample.cpu_user_ms + sample.cpu_kernel_ms;
@@ -540,5 +581,5 @@ fn sampling_this_process() {
     let exe = std::env::current_exe().unwrap();
     assert_eq!(Path::new(&description.exe_path).file_name(), exe.file_name());
     assert_eq!(description.args, std::env::args().collect::<Vec<_>>());
-    assert_eq!(system.sample(u32::MAX >> 1, None), None);
+    assert_eq!(system.sample(NO_PID, None), None);
 }

@@ -26,6 +26,14 @@ pub(super) struct Target {
     pub args: Vec<String>,
 }
 
+/// What the command is connected to, apart from a PTY.
+#[derive(Clone, Copy)]
+pub(super) struct Wiring {
+    pub null_stdin: bool,
+    /// Without a PTY: send stdout and stderr through the same pipe.
+    pub one_pipe: bool,
+}
+
 /// A running command.
 pub(super) struct Started {
     pub pid: u32,
@@ -49,11 +57,11 @@ impl Target {
         Ok(Self { program, args: command.to_vec() })
     }
 
-    /// Start the command inside `pty`, or connected to two pipes.
-    pub fn start(&mut self, pty: Option<&mut Pty>, null_stdin: bool) -> io::Result<Started> {
-        match self.spawn(pty.as_deref(), null_stdin) {
+    /// Start the command inside `pty`, or connected to pipes.
+    pub fn start(&mut self, pty: Option<&mut Pty>, wiring: Wiring) -> io::Result<Started> {
+        match self.spawn(pty.as_deref(), wiring) {
             Err(e) if e.raw_os_error() == Some(libc::ENOEXEC) && is_text(&self.program) => {
-                self.start_in_shell(pty, null_stdin)
+                self.start_in_shell(pty, wiring)
             }
             result => result,
         }
@@ -61,44 +69,51 @@ impl Target {
     }
 
     /// Start a script without a `#!` line. Shells run those themselves.
-    fn start_in_shell(&mut self, pty: Option<&mut Pty>, null_stdin: bool) -> io::Result<Started> {
+    fn start_in_shell(&mut self, pty: Option<&mut Pty>, wiring: Wiring) -> io::Result<Started> {
         let script = self.program.to_string_lossy().into_owned();
         self.program = SHELL.into();
         self.args.splice(..1, [SHELL.to_string(), script]);
         match pty {
             Some(pty) => {
                 pty.renew()?;
-                self.spawn(Some(pty), null_stdin)
+                self.spawn(Some(pty), wiring)
             }
-            None => self.spawn(None, null_stdin),
+            None => self.spawn(None, wiring),
         }
     }
 
-    fn spawn(&self, pty: Option<&Pty>, null_stdin: bool) -> io::Result<Started> {
+    fn spawn(&self, pty: Option<&Pty>, wiring: Wiring) -> io::Result<Started> {
         let exec = ExecArgs::new(&self.program, &self.args)?;
         let screen = pty.map(Pty::reader).transpose()?;
         let mut command = Command::new(&self.program);
-        if null_stdin {
+        if wiring.null_stdin {
             command.stdin(Stdio::null());
         }
         match pty {
             Some(pty) => {
-                if !null_stdin && pty.takes_keys() {
+                if !wiring.null_stdin && pty.takes_keys() {
                     command.stdin(pty.child_stdio()?);
                 }
                 command.stdout(pty.child_stdio()?).stderr(pty.child_stdio()?);
             }
             None => {
-                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                command.stdout(Stdio::piped());
+                if !wiring.one_pipe {
+                    command.stderr(Stdio::piped());
+                }
             }
         }
         let own_terminal = pty.is_some();
+        let one_pipe = wiring.one_pipe && !own_terminal;
         // SAFETY: between fork and exec only async-signal-safe calls are allowed. The
         // closure makes system calls on prepared data and does not allocate.
         unsafe {
             command.pre_exec(move || {
                 if own_terminal {
                     become_session_leader()?;
+                }
+                if one_pipe && libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) == -1 {
+                    return Err(io::Error::last_os_error());
                 }
                 // Done here instead of leaving it to `Command`, whose `execvp` hands
                 // anything it does not recognise to the shell, even a program for another

@@ -3,9 +3,11 @@
 use std::io;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    CloseHandle, DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, TRUE,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// Closes the handle on drop. Never holds a null or invalid handle.
 pub(super) struct OwnedHandle(HANDLE);
@@ -52,6 +54,17 @@ pub(super) fn check(ok: i32) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Another handle for the same object, which a child can inherit.
+pub(super) fn inheritable_copy(of: HANDLE) -> io::Result<OwnedHandle> {
+    let mut copy: HANDLE = std::ptr::null_mut();
+    // SAFETY: the out-pointer is valid, and a bad handle only makes the call fail.
+    check(unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(me, of, me, &mut copy, 0, TRUE, DUPLICATE_SAME_ACCESS)
+    })?;
+    OwnedHandle::new(copy)
 }
 
 /// An anonymous pipe as `(read, write)`. Neither end is inheritable.

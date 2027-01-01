@@ -191,6 +191,7 @@ impl ProcessSource for System {
             io_bytes,
             faults: stat.faults,
             threads: stat.threads,
+            refused: false,
         })
     }
 

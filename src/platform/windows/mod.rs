@@ -8,24 +8,25 @@ mod process;
 mod pseudo_console;
 
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{FALSE, TRUE};
+use windows_sys::Win32::Foundation::{CompareObjectHandles, FALSE, TRUE};
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows_sys::Win32::System::JobObjects::TerminateJobObject;
 
 use self::collector::{Collector, Job, Running};
 use self::console::InputForwarder;
-use self::handle::{pipe, OwnedHandle};
+use self::handle::{inheritable_copy, pipe, OwnedHandle};
 use self::process::{AttributeList, Suspended};
 use self::pseudo_console::PseudoConsole;
 use super::interrupts::Insistence;
-use super::left_running_warning;
 use super::pump::{Host, Inlet, Pump, TICK};
+use super::{left_running_warning, wants_one_pipe};
 use crate::label;
 use crate::model::{CaptureMethod, IoMode, RawRunOutcome, RunOptions, StreamKind};
 use crate::stream::{inner_cols, make_handler, OutputHandler};
@@ -171,12 +172,21 @@ fn spawn_reader(inlet: Inlet, from: OwnedHandle) {
 }
 
 pub(crate) fn run(opts: &RunOptions) -> io::Result<RawRunOutcome> {
-    run_with(opts, |mode| make_handler(opts, mode))
+    run_with(opts, wants_one_pipe(opts), |mode| make_handler(opts, mode))
 }
 
-/// `handler` is told the I/O mode that is actually used.
+/// Whether lagtree's own stdout and stderr are handles for the same object, as after `2>&1`.
+pub(crate) fn stdout_is_stderr() -> bool {
+    let (out, err) = (io::stdout().as_raw_handle(), io::stderr().as_raw_handle());
+    // SAFETY: plain query. It says no if one of them is missing.
+    unsafe { CompareObjectHandles(out, err) != 0 }
+}
+
+/// `one_pipe` is for stdout and stderr in pipe mode, `handler` is told the I/O mode that is
+/// actually used.
 fn run_with(
     opts: &RunOptions,
+    one_pipe: bool,
     handler: impl FnOnce(IoMode) -> Box<dyn OutputHandler>,
 ) -> io::Result<RawRunOutcome> {
     enable_vt_output();
@@ -213,11 +223,16 @@ fn run_with(
     } else {
         let stdin = process::child_stdin(opts.null_stdin)?;
         let (out_read, out_write) = pipe()?;
-        let (err_read, err_write) = pipe()?;
         out_write.set_inheritable(true)?;
-        err_write.set_inheritable(true)?;
         readers.push((StreamKind::Stdout, out_read));
-        readers.push((StreamKind::Stderr, err_read));
+        let err_write = if one_pipe {
+            inheritable_copy(out_write.raw())?
+        } else {
+            let (err_read, err_write) = pipe()?;
+            err_write.set_inheritable(true)?;
+            readers.push((StreamKind::Stderr, err_read));
+            err_write
+        };
         let handles = [stdin.raw(), out_write.raw(), err_write.raw()];
         // Our copies of the write ends close here, so readers see the end of output.
         let attributes = AttributeList::with_handles(&handles)?;
@@ -279,8 +294,9 @@ fn run_with(
             survivors = job.accounting().map_or(0, |a| a.active_processes);
         }
     }
-    if !interrupted && left_running > 0 {
-        // Behave as if lagtree was not there: daemons survive the command.
+    if left_running > 0 {
+        // Behave as if lagtree was not there: daemons survive the command, even one that
+        // was interrupted. If the user insisted, nothing is left.
         let _ = job.set_kill_on_close(false);
         let mut text = left_running_warning(left_running as usize, output_open);
         text.push_str(&closed_with_console(left_running, survivors));
@@ -352,4 +368,4 @@ fn wait_for_exit(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -62,15 +62,19 @@ impl CpuHistory {
 
     /// The process, or the measurement, ended at `end_ms`. Returns the points for
     /// [`crate::model::ProcessSpan::cpu_samples`], which are none if the line from the
-    /// start to the end of the process says it all.
+    /// start to the end of the process says it all. None of them is later than `end_ms`,
+    /// although the end may only have been noticed after another value was recorded.
     pub fn finish(mut self, end_ms: f64, cpu_ms: f64) -> Vec<(f64, f64)> {
         self.record(end_ms, cpu_ms);
-        if self.kept.len() == 1 {
-            return Vec::new();
+        let (_, total) = self.latest.unwrap_or(self.anchor());
+        let mut points: Vec<_> =
+            self.kept.into_iter().skip(1).filter(|&(ms, _)| ms < end_ms).collect();
+        if points.is_empty() {
+            return points;
         }
+        points.push((end_ms, total));
         let tenths = |ms: f64| (ms * 10.0).round() / 10.0;
-        let inner = self.kept.into_iter().skip(1).chain(self.latest);
-        inner.map(|(ms, cpu)| (tenths(ms), tenths(cpu))).collect()
+        points.into_iter().map(|(ms, cpu)| (tenths(ms), tenths(cpu))).collect()
     }
 }
 
@@ -132,7 +136,7 @@ mod tests {
             history.record(point.0, point.1);
             values.push(point);
         }
-        let points: Vec<_> = std::iter::once((0.0, 0.0)).chain(history.finish(0.0, 0.0)).collect();
+        let points: Vec<_> = std::iter::once((0.0, 0.0)).chain(history.finish(25e3, 0.0)).collect();
         assert!(points.len() < 500, "{}", points.len());
         for (ms, cpu) in values {
             assert!((value_at(&points, ms) - cpu).abs() <= TOLERANCE_MS + 0.2);
@@ -149,6 +153,8 @@ mod tests {
         history.record(100.0, 30.0);
         history.record(150.0, 10.0);
         history.record(200.0, 5.0);
-        assert_eq!(history.finish(190.0, 50.0), [(150.0, 30.0), (200.0, 30.0)]);
+        // Nothing is later than the end.
+        assert_eq!(history.clone().finish(190.0, 50.0), [(150.0, 30.0), (190.0, 30.0)]);
+        assert!(history.finish(140.0, 50.0).is_empty());
     }
 }

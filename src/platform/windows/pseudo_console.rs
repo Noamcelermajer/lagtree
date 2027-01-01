@@ -75,11 +75,11 @@ impl PseudoConsole {
         if users == 0 || users == default {
             return Ok(());
         }
-        self.set_code_page(users)
+        self.set_code_page(users, CODE_PAGE_MAX_MS)
     }
 
     /// Only a process inside of the console can do this, so it takes a short-lived one.
-    pub fn set_code_page(&self, page: u32) -> io::Result<()> {
+    pub fn set_code_page(&self, page: u32, max_ms: u32) -> io::Result<()> {
         let system = system_directory();
         let chcp = system.join("chcp.com");
         let target = Target {
@@ -89,7 +89,7 @@ impl PseudoConsole {
         let process = Suspended::create(&target, self.attributes()?, None)?.launch(None)?;
         // SAFETY: the process handle is valid, and the process is ours to end.
         unsafe {
-            if WaitForSingleObject(process.raw(), CODE_PAGE_MAX_MS) != WAIT_OBJECT_0 {
+            if WaitForSingleObject(process.raw(), max_ms) != WAIT_OBJECT_0 {
                 TerminateProcess(process.raw(), 1);
                 return Err(io::ErrorKind::TimedOut.into());
             }

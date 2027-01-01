@@ -32,6 +32,13 @@ pub fn run_command(opts: &RunOptions) -> io::Result<RawRunOutcome> {
     imp::run(opts)
 }
 
+/// Whether the user sees the command's stdout and stderr in one place. They have to go
+/// through one pipe then: two readers would mix up the order of what was written. All lines
+/// are recorded as stdout in that case.
+fn wants_one_pipe(opts: &RunOptions) -> bool {
+    !opts.summary_only && !opts.output_to_stderr && imp::stdout_is_stderr()
+}
+
 pub fn is_tty_stdout() -> bool {
     io::stdout().is_terminal()
 }
@@ -69,7 +76,12 @@ fn left_running_warning(count: usize, output_open: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::process::Command;
+
+    use super::imp::tests::no_other_run;
     use super::*;
+    use crate::model::IoMode;
 
     #[test]
     fn warning_about_processes_left_behind() {
@@ -83,5 +95,47 @@ mod tests {
              is not shown, and it may fail when it writes more"
         );
         assert!(left_running_warning(2, true).ends_with("and they may fail when they write more"));
+    }
+
+    #[test]
+    #[ignore = "only makes sense when started by the test below"]
+    fn output_goes_to_one_place() {
+        let shown = RunOptions {
+            command: Vec::new(),
+            mode: IoMode::Pipe,
+            gutter: true,
+            color: false,
+            ascii: false,
+            summary_only: false,
+            amber_ms: 500.0,
+            red_ms: 2000.0,
+            term_cols: 80,
+            term_rows: 25,
+            max_recorded_lines: 1,
+            output_to_stderr: false,
+            null_stdin: true,
+        };
+        assert!(wants_one_pipe(&shown));
+        assert!(!wants_one_pipe(&RunOptions { summary_only: true, ..shown.clone() }));
+        assert!(!wants_one_pipe(&RunOptions { output_to_stderr: true, ..shown }));
+    }
+
+    /// Starts this test program again, because stdout and stderr cannot be replaced here.
+    #[test]
+    fn one_pipe_only_for_one_place() {
+        let _quiet = no_other_run();
+        let dir = std::env::temp_dir().join(format!("lagtree-one-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| File::create(dir.join(name)).unwrap();
+        let passes = |out: File, err: File| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--ignored", "--exact", "platform::tests::output_goes_to_one_place"]);
+            command.stdout(out).stderr(err).status().unwrap().success()
+        };
+        let both = file("both");
+        assert!(passes(both.try_clone().unwrap(), both));
+        assert!(std::fs::read_to_string(dir.join("both")).unwrap().contains("1 passed"));
+        assert!(!passes(file("out"), file("err")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

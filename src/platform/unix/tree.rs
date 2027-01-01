@@ -45,6 +45,8 @@ pub(super) struct Sample {
     /// Page faults so far. Memory use cannot have grown if this did not.
     pub faults: u64,
     pub threads: u32,
+    /// The system keeps the counters secret, so they are 0 here.
+    pub refused: bool,
 }
 
 /// What a process runs. Expensive to read, so only done when it can have changed.
@@ -147,13 +149,7 @@ impl Growth {
     }
 
     fn finish(self, end_ms: f64, cpu_ms: f64) -> Vec<(f64, f64)> {
-        let mut samples = self.history.finish(end_ms, cpu_ms);
-        // The last scan may have been a moment after the command exited.
-        let end_ms = (end_ms * 10.0).round() / 10.0;
-        for (ms, _) in &mut samples {
-            *ms = ms.min(end_ms);
-        }
-        samples
+        self.history.finish(end_ms, cpu_ms)
     }
 }
 
@@ -274,6 +270,9 @@ impl<S: ProcessSource> Tree<S> {
     fn measure(&mut self, pid: u32, entry: &mut Entry, sample: &Sample, now_ms: f64) {
         let span = &mut self.spans[entry.index];
         self.root_sampled |= entry.index == ROOT;
+        // Not only if all samples were refused: until its exec, `sudo` is a process like any
+        // other. Whether that was seen is a matter of luck, and what came later is unknown.
+        span.measured = !sample.refused;
 
         if !sample.exited {
             let new_image = sample.image.is_some() && sample.image != entry.image;
@@ -435,6 +434,7 @@ impl<S: ProcessSource> Tree<S> {
         if !self.root_sampled || alone {
             root.cpu_user_ms = exit.cpu_user_ms;
             root.cpu_kernel_ms = exit.cpu_kernel_ms;
+            root.measured = true;
         }
         if root.peak_rss_bytes == 0 || (alone && !knows_peak) {
             root.peak_rss_bytes = root.peak_rss_bytes.max(exit.peak_rss_bytes);
@@ -616,6 +616,58 @@ mod tests {
             [("sh", None, 20.0, true), ("make", Some(1), 20.0, false), ("cc", Some(2), 10.0, true)]
         );
         assert_eq!(spans[2].start_ms, 5.0);
+    }
+
+    #[test]
+    fn secret_counters_are_not_taken_for_zero() {
+        let mut t = tree();
+        t.source.start(200, ROOT_PID, "/bin/sh", 2);
+        t.source.start(300, 200, "/bin/cc", 3);
+        t.source.start(301, 200, "/bin/cc", 4);
+        t.source.get(200).cpu_user_ms = 1.0;
+        t.scan(1.0);
+        // The shell runs `sudo`, which starts another program, and a process of our own
+        // exits: nothing is known about that one any more, but it was measured.
+        let s = t.source.get(200);
+        (s.image, s.cpu_user_ms, s.refused) = (Some(77), 0.0, true);
+        t.source.start(400, 200, "/bin/make", 5);
+        t.source.get(400).refused = true;
+        (t.source.get(301).cpu_user_ms, t.source.get(301).rss_bytes) = (0.0, 0);
+        t.source.get(301).io_bytes = None;
+        t.scan(2.0);
+        let spans = t.finish(9.0, &exit());
+        let measured: Vec<_> = spans.iter().map(|s| (s.pid, s.measured)).collect();
+        assert_eq!(
+            measured,
+            [(ROOT_PID, true), (200, false), (300, true), (301, true), (400, false)]
+        );
+    }
+
+    #[test]
+    fn a_process_can_get_rid_of_its_secrets() {
+        let mut t = tree();
+        t.source.start(200, ROOT_PID, "/bin/su", 2);
+        t.source.get(200).refused = true;
+        t.scan(1.0);
+        assert!(!t.spans[1].measured);
+        t.source.get(200).refused = false;
+        t.source.get(200).cpu_user_ms = 50.0;
+        t.scan(2.0);
+        assert!(t.spans[1].measured && t.spans[1].cpu_user_ms == 50.0);
+    }
+
+    #[test]
+    fn the_exit_status_tells_what_a_secretive_command_used() {
+        for children in [0, 1] {
+            let mut t = tree();
+            t.source.get(ROOT_PID).refused = true;
+            (0..children).for_each(|i| t.source.start(200 + i, ROOT_PID, "/bin/cc", 2));
+            t.scan(1.0);
+            let root = t.finish(4.0, &exit()).remove(0);
+            // With children the status is about all of them together.
+            let expected = if children == 0 { (true, 10.0) } else { (false, 0.0) };
+            assert_eq!((root.measured, root.cpu_total_ms()), expected);
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::stream::RecordedOutput;
 /// Interrupts are counted for the whole process, so runs must not overlap.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> MutexGuard<'static, ()> {
+pub(in crate::platform) fn no_other_run() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -33,12 +33,12 @@ fn options(mode: IoMode, command: &[&str]) -> RunOptions {
 }
 
 fn run_ok(mode: IoMode, command: &[&str]) -> RawRunOutcome {
-    let _serial = serial();
+    let _quiet = no_other_run();
     run(&options(mode, command)).unwrap()
 }
 
 fn error(command: &[&str]) -> io::Error {
-    let _serial = serial();
+    let _quiet = no_other_run();
     match run(&options(IoMode::Pipe, command)) {
         Ok(_) => panic!("{command:?} was started"),
         Err(e) => e,
@@ -98,6 +98,18 @@ fn output_is_recorded_in_both_modes() {
 }
 
 #[test]
+fn one_pipe_keeps_the_order() {
+    let _quiet = no_other_run();
+    let script = "for /l %i in (1,1,100) do @(echo out %i& echo err %i>&2)";
+    let options = options(IoMode::Pipe, &["cmd", "/c", script]);
+    let outcome = run_with(&options, true, |mode| make_handler(&options, mode)).unwrap();
+    let expected: Vec<String> =
+        (1..=100).flat_map(|i| [format!("out {i}"), format!("err {i}")]).collect();
+    assert_eq!(texts(&outcome), expected);
+    assert!(outcome.lines.iter().all(|l| l.stream == StreamKind::Stdout));
+}
+
+#[test]
 fn short_lived_children_are_all_captured() {
     let outcome = run_ok(IoMode::Pipe, &["cmd", "/c", "for /l %i in (1,1,20) do @cmd /c exit %i"]);
     let (root, children) = outcome.processes.split_first().unwrap();
@@ -125,7 +137,7 @@ fn tree_shows_who_started_whom() {
 #[test]
 fn background_process_does_not_hold_up_the_end() {
     for mode in [IoMode::Pipe, IoMode::Pty] {
-        let _serial = serial();
+        let _quiet = no_other_run();
         let begun = Instant::now();
         // Runs for about 7 seconds and keeps the output open.
         let command = ["cmd", "/c", "start /b ping -n 8 127.0.0.1 & echo done"];
@@ -152,10 +164,49 @@ fn input_ends_when_there_is_none() {
     }
 }
 
+/// Interrupts the command when it writes something.
+struct InterruptOnce(bool);
+
+impl OutputHandler for InterruptOnce {
+    fn on_bytes(&mut self, _stream: StreamKind, _now_ms: f64, _chunk: &[u8]) {
+        if !std::mem::replace(&mut self.0, true) {
+            count_interrupt();
+        }
+    }
+
+    fn on_tick(&mut self, _now_ms: f64, _active: &dyn Fn() -> String) {}
+
+    fn finish(&mut self, _now_ms: f64) {}
+
+    fn take_output(&mut self) -> RecordedOutput {
+        RecordedOutput::default()
+    }
+}
+
+#[test]
+fn background_processes_survive_an_interrupt() {
+    let _quiet = no_other_run();
+    let dir = TempDir::new("survivor");
+    let marker = dir.0.join("survived");
+    dir.file("later.cmd", "@ping -n 4 127.0.0.1 >nul\r\n@echo y> \"%~dp0survived\"\r\n");
+    let script = "@echo x\r\n@start /b cmd /c \"%~dp0later.cmd\" >nul 2>&1\r\n\
+                  @ping -n 2 127.0.0.1 >nul\r\n@exit 5\r\n";
+    let options = options(IoMode::Pipe, &[&dir.file("main.cmd", script)]);
+    let outcome = run_with(&options, false, |_| Box::new(InterruptOnce(false))).unwrap();
+    assert!(!marker.exists(), "the background process ended too early to tell");
+    assert_eq!((outcome.exit_code, outcome.interrupted), (5, true));
+    assert!(outcome.warnings[0].contains("still running"), "{:?}", outcome.warnings);
+    let begun = Instant::now();
+    while !marker.exists() {
+        assert!(begun.elapsed() < Duration::from_secs(20), "the background process was ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn insisting_ends_a_command_and_its_children() {
     for mode in [IoMode::Pipe, IoMode::Pty] {
-        let _serial = serial();
+        let _quiet = no_other_run();
         let done = Arc::new(AtomicU32::new(0));
         let user = {
             let done = Arc::clone(&done);
@@ -174,6 +225,7 @@ fn insisting_ends_a_command_and_its_children() {
         assert!(outcome.interrupted);
         assert_eq!(outcome.exit_code, 130);
         assert!(outcome.processes.iter().all(|p| p.exited));
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
     }
 }
 
@@ -259,14 +311,14 @@ impl OutputHandler for Trouble {
 #[test]
 fn a_paused_terminal_does_not_make_the_command_look_slower() {
     for mode in [IoMode::Pipe, IoMode::Pty] {
-        let _serial = serial();
+        let _quiet = no_other_run();
         let dir = TempDir::new("paused");
         let marker = dir.0.join("done");
         let script = format!("echo x& ping -n 2 127.0.0.1 >nul& echo y> {}", marker.display());
         let trouble = Trouble { paused_until: Some(marker), ..Trouble::default() };
         let begun = Instant::now();
         let options = options(mode, &["cmd", "/c", &script]);
-        let outcome = run_with(&options, |_| Box::new(trouble)).unwrap();
+        let outcome = run_with(&options, false, |_| Box::new(trouble)).unwrap();
         let hidden_ms = begun.elapsed().as_secs_f64() * 1000.0 - outcome.wall_ms;
         assert!(hidden_ms > 800.0, "{mode:?}: the pause was measured, {hidden_ms}");
     }
@@ -274,11 +326,11 @@ fn a_paused_terminal_does_not_make_the_command_look_slower() {
 
 #[test]
 fn closing_the_pseudo_console_ends_a_command_nobody_reads() {
-    let _serial = serial();
+    let _quiet = no_other_run();
     let trouble = Trouble { gone: Some(StreamKind::Pty), ..Trouble::default() };
     let begun = Instant::now();
     let options = options(IoMode::Pty, &["ping", "-n", "30", "127.0.0.1"]);
-    let outcome = run_with(&options, |_| Box::new(trouble)).unwrap();
+    let outcome = run_with(&options, false, |_| Box::new(trouble)).unwrap();
     assert!(begun.elapsed() < Duration::from_secs(15));
     assert!(outcome.exit_code != 0 && !outcome.interrupted);
 }
@@ -327,7 +379,8 @@ fn shell_commands_get_a_hint() {
 #[test]
 fn code_page_stays_set_in_the_pseudo_console() {
     let (console, _input, output) = PseudoConsole::open(80, 24).unwrap();
-    console.set_code_page(65001).unwrap();
+    // On a busy machine this takes longer than a user should have to wait for it.
+    console.set_code_page(65001, 60_000).unwrap();
     let chcp = ["cmd", "/c", "chcp"].map(String::from);
     let target = process::build_target(&chcp).unwrap();
     let process = Suspended::create(&target, console.attributes().unwrap(), None).unwrap();
@@ -337,7 +390,11 @@ fn code_page_stays_set_in_the_pseudo_console() {
     let handler = make_handler(&options(IoMode::Pty, &[]), IoMode::Pty);
     let pump = Pump::start(Instant::now(), handler, no_display());
     spawn_reader(pump.inlet(StreamKind::Pty), output);
-    pump.drain(&mut || pump.inlets_closed());
+    let begun = Instant::now();
+    while !pump.inlets_closed() {
+        assert!(begun.elapsed() < Duration::from_secs(20), "the output never ends");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let lines = pump.finish(&mut || false).unwrap().lines;
     assert!(lines.iter().any(|l| l.text.contains("65001")), "{lines:?}");
 }

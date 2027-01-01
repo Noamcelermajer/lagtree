@@ -10,26 +10,24 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{
-    DuplicateHandle, DUPLICATE_SAME_ACCESS, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, TRUE,
-};
+use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Console::{GetStdHandle, HPCON, STD_INPUT_HANDLE};
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentThread, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, SetThreadPriority, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW,
+    STARTUPINFOEXW, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 use super::cmdline;
 use super::collector::Job;
-use super::handle::{check, OwnedHandle};
+use super::handle::{check, inheritable_copy, OwnedHandle};
 use crate::platform::hints;
 
 const ERROR_BAD_EXE_FORMAT: i32 = 193;
@@ -256,15 +254,11 @@ fn describe_spawn_error(err: io::Error, exe: &Path) -> io::Error {
 /// An inheritable handle for the child's stdin: ours, or `NUL`.
 pub(super) fn child_stdin(null: bool) -> io::Result<OwnedHandle> {
     if !null {
-        // SAFETY: duplicates our own stdin; failure falls through to NUL.
-        unsafe {
-            let ours = GetStdHandle(STD_INPUT_HANDLE);
-            if !ours.is_null() && ours != INVALID_HANDLE_VALUE {
-                let me = GetCurrentProcess();
-                let mut dup: HANDLE = std::ptr::null_mut();
-                if DuplicateHandle(me, ours, me, &mut dup, 0, TRUE, DUPLICATE_SAME_ACCESS) != 0 {
-                    return OwnedHandle::new(dup);
-                }
+        // SAFETY: plain call; a missing handle is handled.
+        let ours = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if !ours.is_null() && ours != INVALID_HANDLE_VALUE {
+            if let Ok(copy) = inheritable_copy(ours) {
+                return Ok(copy);
             }
         }
     }
@@ -286,15 +280,25 @@ pub(super) fn child_stdin(null: bool) -> io::Result<OwnedHandle> {
 }
 
 /// Report the moment the process exits. This needs a thread that does nothing else, or
-/// the time would be wrong whenever something else takes long.
+/// the time would be wrong whenever something else takes long. The exit time that the kernel
+/// keeps would be too early: a process with much memory takes a while to go away after it,
+/// and whoever started the process waits for that as well.
 pub(super) fn watch_exit(process: Arc<OwnedHandle>) -> Receiver<Instant> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        run_before_others();
         // SAFETY: waiting on an owned process handle.
         unsafe { WaitForSingleObject(process.raw(), INFINITE) };
         let _ = sender.send(Instant::now());
     });
     receiver
+}
+
+/// For threads that take the time of events and do next to nothing else. Without it, they
+/// have to wait for their turn while the command keeps all cores busy.
+pub(super) fn run_before_others() {
+    // SAFETY: concerns the calling thread only. If it fails, times are less exact.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
 }
 
 pub(super) fn exit_code(process: &OwnedHandle) -> io::Result<u32> {

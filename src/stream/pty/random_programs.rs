@@ -63,7 +63,10 @@ impl Program {
                 self.lines.push((String::new(), Some(self.now_ms)));
             }
             1 => self.bar(),
-            2 => self.list(),
+            2 => match self.random.below(2) {
+                0 => self.list(),
+                _ => self.changing_list(),
+            },
             3 | 4 => self.spinner(),
             5 => self.write("\x1b[?1049h\x1b[Hfull screen\r\n\x1b[?1049l".into()),
             _ => {
@@ -105,6 +108,38 @@ impl Program {
             let time = (r + 1 == height || frames == 1).then_some(self.now_ms);
             self.lines.push((format!("{id}.{r} state {}", frames - 1), time));
         }
+    }
+
+    /// A list that becomes longer and shorter, with empty rows in it and lines printed above
+    /// it. It can be erased in the end, and something else is printed in its place.
+    fn changing_list(&mut self) {
+        let id = self.writes.len();
+        let how = self.random.below(4);
+        let frames = self.random.below(4) + 1;
+        let mut drawn = 0;
+        for frame in 0..frames {
+            let is_last = frame + 1 == frames;
+            let height = self.random.below(4) + usize::from(!is_last || frame == 0);
+            let mut rows = Vec::new();
+            if frame > 0 && (height == 0 || self.random.below(3) == 0) {
+                rows.push(format!("{id} above {frame}"));
+                self.lines.push((format!("{id} above {frame}"), None));
+            }
+            for r in 0..height {
+                let is_empty = r + 1 < height && self.random.below(4) == 0;
+                rows.push(if is_empty { String::new() } else { format!("{id}.{r} state {frame}") });
+            }
+            self.write(redraw(drawn, &rows, how));
+            drawn = height;
+            if is_last {
+                let rows = rows.into_iter().rev().take(height).rev();
+                self.lines.extend(rows.map(|row| (row, None)));
+            } else {
+                self.wait();
+            }
+        }
+        // What comes at once could be the rest of the list.
+        self.now_ms += 60.0;
     }
 
     /// One line that can take several rows. Each frame has another length.
@@ -168,6 +203,20 @@ fn erase_rows(rows: usize, below: usize, how: usize) -> String {
             let blanks = vec![" ".repeat(INNER); rows].join("\r\n");
             to_last + &to_first + "\r" + &blanks + "\r" + &to_first
         }
+    }
+}
+
+/// Draw rows over those `drawn` before, which the cursor is below of.
+fn redraw(drawn: usize, rows: &[String], how: usize) -> String {
+    let up = if drawn > 0 { format!("\x1b[{drawn}A") } else { String::new() };
+    let lines = |before: &str, after: &str| -> String {
+        rows.iter().map(|row| format!("{before}{row}{after}\r\n")).collect()
+    };
+    match how {
+        0 => up + &lines("\x1b[2K", "") + "\x1b[J",
+        1 => up + &lines("", "\x1b[K") + "\x1b[J",
+        2 => up + "\x1b[J" + &lines("", ""),
+        _ => "\x1b[2K".to_string() + &"\x1b[1A\x1b[2K".repeat(drawn) + "\x1b[G" + &lines("", ""),
     }
 }
 

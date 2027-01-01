@@ -664,6 +664,65 @@ fn lines_under_a_progress_pane_keep_their_end_and_their_time() {
     }
 }
 
+/// PowerShell ends its pane with a blank row. Four lines are under it here.
+#[test]
+fn a_line_under_the_end_of_a_progress_pane_keeps_its_time() {
+    let blanks = " ".repeat(INNER);
+    let pane = pane().replace("\x1b[m", &format!("{blanks}\x1b[m"));
+    let covered = format!("{pane}\x1b[7;1H");
+    let under = ["a", "b", "c", "d"].map(|text| format!("{text:INNER$}")).concat();
+    let writes = [
+        (100.0, "one\r\ntwo\r\n"),
+        (1_000.0, "a\r\n"),
+        (2_000.0, "b\r\n"),
+        (3_000.0, "c\r\n"),
+        (4_000.0, "d\r\n"),
+        (4_200.0, &covered),
+        (5_000.0, &pane),
+        (6_000.0, &format!("\x1b[3;1H{under}\x1b[7;1H")),
+        (7_000.0, "end\r\n"),
+    ];
+    let want = [
+        line("one", 100.0, 100.0),
+        line("two", 100.0, 0.0),
+        line("a", 1_000.0, 900.0),
+        line("b", 2_000.0, 1_000.0),
+        line("c", 3_000.0, 1_000.0),
+        line("d", 4_000.0, 1_000.0),
+        line("end", 7_000.0, 3_000.0),
+    ];
+    assert_eq!(timed(&mut conpty_rig(), &writes), want);
+}
+
+/// ConPTY goes on behind the last cell of the pane without a newline.
+#[test]
+fn a_line_right_below_a_progress_pane_is_recorded() {
+    let covered = format!("{}d\r\n", pane());
+    let under = ["a", "b", "c"].map(|text| format!("{text:INNER$}")).concat();
+    for first in ["one\r\ntwo\r\n", "one\r\n\r\n"] {
+        for a in ["a\r\n", "\r\n"] {
+            let writes = [
+                (100.0, first),
+                (1_000.0, a),
+                (2_000.0, "b\r\n"),
+                (3_000.0, "c\r\n"),
+                (4_000.0, &covered),
+                (
+                    6_000.0,
+                    &format!(
+                        "\x1b[3;1H{}\x1b[7;1H",
+                        under.replace('a', if a == "\r\n" { " " } else { "a" })
+                    ),
+                ),
+                (7_000.0, "end\r\n"),
+            ];
+            let lines = timed(&mut conpty_rig(), &writes);
+            let lines: Vec<&str> = lines.iter().map(|line| &line.0[..]).collect();
+            assert_eq!(lines[3..], ["b", "c", "d", "end"], "{first:?} {a:?}");
+        }
+    }
+}
+
 /// It can reach almost to the edge, and the pane can be erased before it is shown.
 #[test]
 fn a_long_line_from_under_a_progress_pane_has_an_end() {
@@ -1603,6 +1662,198 @@ fn rows_that_a_list_has_lost_are_no_lines() {
         rig.tracker.conpty = conpty;
         assert_eq!(timed(&mut rig, &writes[..6]), want[..2]);
     }
+}
+
+/// The second row of the long entry is free for a new line, the row below it still has one.
+#[test]
+fn lines_in_the_place_of_a_wrapped_entry_keep_their_order() {
+    let long = "p".repeat(INNER + 5);
+    let clear = "\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[G";
+    let wide = format!("b{long}");
+    for conpty in [true, false] {
+        for b in ["b", &wide] {
+            let mut rig = Rig::new(Display::Live);
+            rig.tracker.conpty = conpty;
+            let writes = [
+                (50.0, "begin\r\n"),
+                (100.0, &format!("{long}\r\nfetch\r\n")),
+                (1_000.0, &format!("{clear}a\r\n{b}\r\nc\r\n")),
+                (2_000.0, "end\r\n"),
+            ];
+            let want = [
+                line("begin", 50.0, 50.0),
+                line("a", 1_000.0, 950.0),
+                line(b, 1_000.0, 0.0),
+                line("c", 1_000.0, 0.0),
+                line("end", 2_000.0, 1_000.0),
+            ];
+            assert_eq!(timed(&mut rig, &writes), want);
+            let times = [1, 2].map(|r| rig.terminal.rows()[r][..7].to_string());
+            assert_eq!(times, [" +0.95s", " +0.00s"]);
+        }
+    }
+}
+
+/// A row above gets its text late. The lines below it were waited for before that.
+#[test]
+fn lines_keep_their_time_if_a_row_above_them_changes() {
+    for first in ["".to_string(), "p".repeat(INNER + 5)] {
+        let up = if first.is_empty() { "\x1b[3A" } else { "\x1b[3A\x1b[1A\x1b[2K\x1b[1B" };
+        let writes = [
+            (50.0, format!("{first}\r\n")),
+            (1_000.0, "a\r\n".into()),
+            (2_000.0, "b\r\n".into()),
+            (3_000.0, format!("{up}\x1b[2Kdone\x1b[3B\r")),
+            (4_000.0, "end\r\n".into()),
+        ];
+        let writes: Vec<_> = writes.iter().map(|(ms, text)| (*ms, &text[..])).collect();
+        let lines = timed(&mut Rig::new(Display::Live), &writes);
+        let time = |text: &str| lines.iter().find(|line| line.0 == text).unwrap().2;
+        assert_eq!([time("b"), time("done"), time("end")], [1_000.0; 3]);
+    }
+}
+
+/// What a runner of tests shows while it works: results above, a status with an empty row
+/// below. In the end the status is shorter or gone.
+#[test]
+fn a_list_with_an_empty_row_takes_no_wait_with_it() {
+    let clear = "\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[1A\x1b[2K\x1b[G";
+    let status = |n: usize| format!("RUNS a{n}\r\n\r\nTests: {n}\r\n");
+    let writes = [
+        (50.0, "begin\r\n".to_string()),
+        (100.0, status(0)),
+        (1_000.0, format!("{clear}{}", status(1))),
+        (2_000.0, format!("{clear}PASS a1\r\n{}", status(2))),
+        (3_000.0, "\x1b[3A\x1b[JPASS a2\r\n".to_string()),
+        (3_100.0, "cleaning up\r\n".to_string()),
+        (4_000.0, "end\r\n".to_string()),
+    ];
+    let writes: Vec<_> = writes.iter().map(|(ms, text)| (*ms, &text[..])).collect();
+    for conpty in [true, false] {
+        let mut rig = Rig::new(Display::Live);
+        rig.tracker.conpty = conpty;
+        let want = [
+            line("begin", 50.0, 50.0),
+            line("PASS a1", 2_000.0, 1_950.0),
+            line("PASS a2", 3_000.0, 1_000.0),
+            line("cleaning up", 3_100.0, 100.0),
+            line("end", 4_000.0, 900.0),
+        ];
+        assert_eq!(timed(&mut rig, &writes), want);
+        let times = rig.terminal.rows().iter().map(|row| row[..7].to_string()).collect::<Vec<_>>();
+        assert_eq!(times, [" +0.05s", " +1.95s", " +1.00s", " +0.10s", " +0.90s"]);
+    }
+}
+
+/// The rest of the list is erased a moment after its first row became the result.
+#[test]
+fn a_line_in_the_place_of_an_erased_one_is_a_new_one() {
+    let writes = [
+        (50.0, "begin\r\n"),
+        (100.0, "\r\n"),
+        (200.0, "fetch\r\n"),
+        (300.0, "link\r\n"),
+        (1_000.0, "\x1b[3A\x1b[2Kresult\r\n\x1b[J"),
+        (1_100.0, "next\r\n"),
+    ];
+    let want =
+        [line("begin", 50.0, 50.0), line("result", 1_000.0, 950.0), line("next", 1_100.0, 100.0)];
+    assert_eq!(timed(&mut Rig::new(Display::Live), &writes), want);
+}
+
+/// One line of several rows takes the place of a list.
+#[test]
+fn a_long_line_in_the_place_of_a_list_is_one_line() {
+    let long = "r".repeat(INNER * 2 + 5);
+    let writes = [
+        (100.0, "fetch\r\nlink\r\nwrite\r\n"),
+        (1_000.0, &format!("\x1b[3A\x1b[J{long}\r\n")),
+        (2_000.0, "end\r\n"),
+    ];
+    let mut rig = Rig::new(Display::Live);
+    assert_eq!(
+        timed(&mut rig, &writes),
+        [line(&long, 1_000.0, 1_000.0), line("end", 2_000.0, 1_000.0)]
+    );
+}
+
+/// PowerShell shows a line that was printed under its pane only when the pane has gone.
+#[test]
+fn a_hidden_line_is_recorded_where_it_is_shown() {
+    let under = ["a", "b", "hidden"].map(|text| format!("{text:INNER$}")).concat();
+    let writes = [
+        (100.0, "one\r\ntwo\r\na\r\nb\r\n"),
+        (1_000.0, &format!("{}\r\nbelow\r\n", pane())),
+        (2_000.0, &format!("\x1b[3;1H{under}\x1b[7;1H")),
+        (3_000.0, "end\r\n"),
+    ];
+    let lines = timed(&mut conpty_rig(), &writes);
+    let lines: Vec<&str> = lines.iter().map(|line| &line.0[..]).collect();
+    assert_eq!(lines, ["one", "two", "a", "b", "hidden", "below", "end"]);
+}
+
+/// `Write-Warning` erases the pane first. The newline after a row that ends with a few blanks
+/// is missing then.
+#[test]
+fn a_line_below_text_from_under_a_pane_is_not_joined() {
+    // The text begins in the first row of the pane or above it.
+    for (wait, before) in [(0.0, "1\r\n2"), (20.0, "1\r\n2"), (150.0, "1\r\n2"), (20.0, "1")] {
+        let (blanks, x) = (" ".repeat(INNER), "x".repeat(INNER - 6));
+        let home = format!("\x1b[{};1H", before.lines().count() + 1);
+        let writes = [
+            (50.0, &format!("{before}\r\n")),
+            (100.0, &format!("{}{home}", pane())),
+            (900.0, &format!("\x1b[m\x1b[3;1H{blanks}{blanks}{blanks}{home}")),
+            (900.0 + wait, &format!("\x1b[38;5;11mWARNING: names\r\n{x:INNER$}")),
+            (915.0 + wait, &"\x1b[mafter\x1b[K\r\n".to_string()),
+            (2_000.0, &"done\r\n".to_string()),
+        ];
+        let writes = writes.map(|(ms, text)| (ms, &text[..]));
+        let lines = timed(&mut conpty_rig(), &writes);
+        let lines: Vec<&str> = lines.iter().map(|line| &line.0[..]).collect();
+        let want: Vec<&str> =
+            before.lines().chain(["WARNING: names", &x, "after", "done"]).collect();
+        assert_eq!(lines, want, "{wait}");
+    }
+}
+
+/// Only what was under a pane has to end where the blanks begin.
+#[test]
+fn a_coloured_row_does_not_cut_the_lines_below_it() {
+    let banner = format!("\x1b[44m{:INNER$}\x1b[m\r\n", " Summary");
+    let table = format!("{:INNER$}some description", "pkg 1.0.0");
+    let text = format!("{banner}building 1\r\n\x1b[1A\x1b[2Kbuilding 2\r\n{table}\r\n{table}\r\n");
+    let mut rig = conpty_rig();
+    rig.feed(0.0, text.as_bytes());
+    assert_eq!(texts(&rig.finish(0.0)), [" Summary", "building 2", &table, &table]);
+}
+
+/// Blocks of colour like those at the end of neofetch, and a bar made of blanks.
+#[test]
+fn coloured_blanks_stay_on_the_screen() {
+    let blocks = "\x1b[41m   \x1b[42m   \x1b[m\r\n\x1b[43m   \x1b[m\r\n";
+    let bar = "a\r\nwaiting\r\n\x1b[2A\x1b[2Ka 40%\r\n\x1b[2K\x1b[42m      \x1b[m\r\n";
+    for (writes, rows) in [
+        (vec![(0.0, "begin\r\n"), (100.0, blocks)], 3),
+        (vec![(0.0, blocks), (100.0, "\x1b[2J\x1b[Hafter\r\n")], 3),
+        (vec![(0.0, bar), (1_000.0, "next\r\n")], 3),
+    ] {
+        let mut rig = Rig::new(Display::Live);
+        let lines = timed(&mut rig, &writes);
+        assert_eq!((lines.len(), rig.terminal.rows().len()), (rows, rows), "{writes:?}");
+    }
+}
+
+/// The text in front of the cursor is not from the command.
+#[test]
+fn a_silent_command_erases_nothing() {
+    let mut rig = Rig::new(Display::Live);
+    rig.finish(1_000.0);
+    assert!(!rig.written.lock().unwrap().contains(&b'J'));
+    rig.terminal.parser.process(b"Checking ... ");
+    let mut rig = Rig { terminal: rig.terminal, ..Rig::new(Display::Live) };
+    rig.finish(1_000.0);
+    assert_eq!(rig.terminal.rows(), ["Checking ..."]);
 }
 
 #[test]

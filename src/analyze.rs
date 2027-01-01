@@ -566,6 +566,7 @@ pub fn find_stalls(
                 redraws: lines.get(w.line).map_or(0, |l| l.redraws),
                 cpu_ms,
                 active_processes,
+                more_groups: 0,
             }
         })
         .collect()
@@ -711,6 +712,7 @@ impl<'a> Activity<'a> {
                 count: members.len(),
                 overlap_ms: union_ms(&spans).min(window.duration_ms()),
                 cpu_ms: members.iter().map(|m| m.cpu_ms).sum(),
+                measured: members.iter().all(|m| tree.processes[m.index].measured),
             }
         });
         (tree_cpu_ms, most_relevant(contributors.collect(), window.duration_ms()))

@@ -22,6 +22,7 @@ pub fn span(id: u64, parent: Option<u64>, name: &str, start_ms: f64, end_ms: f64
         io_bytes: id * 300 * 1024,
         exit_code: Some(0),
         exited: true,
+        measured: true,
     }
 }
 
@@ -90,7 +91,9 @@ pub fn build_trace() -> Trace {
                     count,
                     overlap_ms: (end - start) * 0.98,
                     cpu_ms: cpu * 0.95,
+                    measured: true,
                 }],
+                more_groups: 0,
             }
         };
     let stalls = vec![

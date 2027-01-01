@@ -303,6 +303,7 @@ impl State {
             io_bytes: 0,
             exit_code: None,
             exited: false,
+            measured: true,
         });
         self.live.insert(pid, Live { index, handle, cpu: Some(CpuHistory::new(now_ms)) });
     }

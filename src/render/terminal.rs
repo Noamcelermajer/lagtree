@@ -1837,6 +1837,7 @@ mod tests {
                 count,
                 overlap_ms: 1.0,
                 cpu_ms: 1.0,
+                measured: true,
             })
             .into();
         assert_eq!(culprits(&active, 60, style(80)), "rustc ×16, link · x, git · x");

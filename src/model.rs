@@ -72,6 +72,9 @@ pub struct ProcessSpan {
     pub exit_code: Option<i32>,
     /// False if the process was still running when the measurement ended.
     pub exited: bool,
+    /// False if the system did not let lagtree read the counters of this process, as macOS
+    /// does for processes of other users. CPU time, memory and I/O are 0 then and say nothing.
+    pub measured: bool,
 }
 
 impl ProcessSpan {
@@ -124,6 +127,8 @@ pub struct StallEvent {
     /// The processes the command was waiting for, most relevant first. Parents that
     /// merely waited for a listed child, without working themselves, are left out.
     pub active_processes: Vec<StallContributor>,
+    /// Groups that are missing in `active_processes`, because only the first ones are kept.
+    pub more_groups: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -137,6 +142,8 @@ pub struct StallContributor {
     pub overlap_ms: f64,
     /// CPU time of the group during the window.
     pub cpu_ms: f64,
+    /// False if that is not known, see [`ProcessSpan::measured`].
+    pub measured: bool,
 }
 
 /// Wall times of repeated runs (`--runs N`).

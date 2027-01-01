@@ -190,6 +190,7 @@ impl<S: ProcessSource> Tree<S> {
             io_bytes: 0,
             exit_code: None,
             exited: false,
+            measured: true,
         };
         let live = HashMap::from([(root_pid, Entry::new(ROOT))]);
         Self {
@@ -366,6 +367,7 @@ impl<S: ProcessSource> Tree<S> {
             io_bytes: 0,
             exit_code: None,
             exited: false,
+            measured: true,
         });
         self.growth.push(Growth::new(start_ms));
         let mut entry = Entry::new(index);

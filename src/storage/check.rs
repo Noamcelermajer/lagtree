@@ -318,7 +318,9 @@ mod tests {
         let good = json(&build_trace());
         assert_eq!(error(b""), "the file is empty");
         assert_eq!(error(b" \n"), "the file is empty");
-        for cut in [1, 20, good.len() / 2, good.len() - 1] {
+        // Not in the middle of a number, which counts as a wrong number.
+        let processes = good.iter().position(|&b| b == b'[').unwrap();
+        for cut in [1, 20, processes, good.len() - 1] {
             assert!(error(&good[..cut]).contains("ends in the middle"), "cut at {cut}");
         }
         assert!(error(b"{\"schema_version\": nope}").contains("line 1 column"));

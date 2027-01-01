@@ -541,7 +541,9 @@ fn many_lanes_and_deep_trees() {
                 count: 1,
                 overlap_ms: 1.0,
                 cpu_ms: 1.0,
+                measured: true,
             }],
+            more_groups: 0,
         })
         .collect();
     check(&draw(&t, &options(0, 40)));

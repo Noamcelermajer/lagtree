@@ -3,7 +3,7 @@
 //! what was recorded and with what the user's terminal shows.
 
 use super::super::test_util::Random;
-use super::tests::{Rig, INNER};
+use super::tests::{task_frame, Rig, INNER};
 use super::*;
 
 /// The screen has 8 rows, so this can always be redrawn.
@@ -63,9 +63,10 @@ impl Program {
                 self.lines.push((String::new(), Some(self.now_ms)));
             }
             1 => self.bar(),
-            2 => match self.random.below(2) {
+            2 => match self.random.below(3) {
                 0 => self.list(),
-                _ => self.changing_list(),
+                1 => self.changing_list(),
+                _ => self.task_list(),
             },
             3 | 4 => self.spinner(),
             5 => self.write("\x1b[?1049h\x1b[Hfull screen\r\n\x1b[?1049l".into()),
@@ -136,6 +137,50 @@ impl Program {
                 self.lines.extend(rows.map(|row| (row, None)));
             } else {
                 self.wait();
+            }
+        }
+        // What comes at once could be the rest of the list.
+        self.now_ms += 60.0;
+    }
+
+    /// Entries that finish one after the other, with the output of the running one below it
+    /// and often a header that always changes.
+    fn task_list(&mut self) {
+        let id = self.writes.len();
+        let has_header = self.random.below(3) > 0;
+        let how = self.random.below(5);
+        let frames = self.random.below(6) + 2;
+        let mut entries = vec![format!("{id} task 0 runs")];
+        let (mut drawn, mut output) = (0, 0);
+        for frame in 0..frames {
+            let is_last = frame + 1 == frames;
+            let running = entries.len() - 1;
+            // Output disappears together with a change of the entry above it.
+            if is_last || self.random.below(2) == 0 {
+                entries[running] = format!("{id} task {running} done");
+                if running < 2 && !is_last {
+                    entries.push(format!("{id} task {} runs", running + 1));
+                }
+                output = 0;
+            } else if entries[running].ends_with("runs") {
+                output = self.random.below(3).max(output);
+            }
+            let mut rows = Vec::new();
+            if has_header {
+                rows.push(format!("{id} header {frame}"));
+            }
+            rows.extend(entries.iter().cloned());
+            rows.extend((0..output).map(|row| format!("{id} output {frame}.{row}")));
+            if how < 4 {
+                self.write(redraw(drawn, &rows, how));
+            } else {
+                task_frame(drawn, &rows).into_iter().for_each(|text| self.write(text));
+            }
+            drawn = rows.len();
+            if is_last {
+                self.lines.extend(rows.into_iter().map(|row| (row, None)));
+            } else {
+                self.now_ms += [60.0, 100.0, 400.0, 1500.0][self.random.below(4)];
             }
         }
         // What comes at once could be the rest of the list.

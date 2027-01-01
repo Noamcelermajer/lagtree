@@ -749,6 +749,35 @@ fn a_long_line_from_under_a_progress_pane_has_an_end() {
     }
 }
 
+/// The pane is over an empty line or over the beginning of a long one, and a line is printed
+/// under it. ConPTY paints only the rows again that were hidden.
+#[test]
+fn a_line_is_recorded_without_the_text_of_a_pane_and_to_its_end() {
+    let long = "w".repeat(INNER * 3 - 5);
+    for (before, printed) in [(2, ""), (3, ""), (3, &long[..]), (4, &long[INNER..])] {
+        let start = "short\r\n".repeat(before) + printed + "\r\n";
+        let end = before + printed.len().div_ceil(INNER).max(1) + 1;
+        let covered = |row: usize| format!("{}\x1b[{row};1H", pane());
+        let filled = |text: &str| format!("{text:0$}", text.len().div_ceil(INNER).max(1) * INNER);
+        let hidden = filled("short").repeat(before - 2) + &filled(printed) + &filled("inside");
+        let hidden = hidden + &" ".repeat(INNER * 3);
+        let below = if end < 6 { String::new() } else { "inside".into() };
+        let uncovered =
+            format!("\x1b[3;1H{}\x1b[{end};1H{below}\x1b[{};1H", &hidden[..INNER * 3], end + 1);
+        let writes = [
+            (100.0, &start[..]),
+            (1_000.0, &covered(end)),
+            (2_000.0, &covered(end + 1)),
+            (3_000.0, &uncovered),
+            (3_001.0, "end\r\n"),
+        ];
+        let lines = timed(&mut conpty_rig(), &writes);
+        let texts: Vec<&str> = lines.iter().map(|line| &line.0[..]).collect();
+        let want = [vec!["short"; before], vec![printed, "inside", "end"]].concat();
+        assert_eq!(texts, want);
+    }
+}
+
 /// The first row of the pane is blank, so the line seems to go on in the second one.
 #[test]
 fn a_line_under_the_top_of_a_progress_pane_keeps_its_time() {
@@ -1291,6 +1320,31 @@ fn resize_repaint_is_not_new_output() {
     }
 }
 
+/// A line that is printed while ConPTY still paints, or one that was not complete then.
+#[test]
+fn lines_keep_their_times_in_a_resize() {
+    for open in ["", "Press any key . . . "] {
+        let (rows, cols) = (ROWS + 1, COLS);
+        let mut rig = conpty_rig();
+        for (ms, text) in [(100.0, "one"), (600.0, "two"), (2_100.0, "three")] {
+            rig.feed(ms, format!("{text}\r\n").as_bytes());
+        }
+        rig.feed(2_400.0, open.as_bytes());
+        rig.resize(cols, rows);
+        let cursor = (3, open.len() as u16);
+        let frame = conpty_repaint(rows, cols, &["one", "two", "three", open], cursor);
+        rig.feed(3_000.0, frame.as_bytes());
+        rig.feed(3_005.0, b"four\r\n");
+        rig.tick(3_100.0, "busy");
+        rig.feed(3_500.0, b"five\r\n");
+        let lines = rig.finish(4_000.0);
+        let four = format!("{open}four");
+        assert_eq!(texts(&lines), ["one", "two", "three", &four, "five"]);
+        let times: Vec<f64> = lines.iter().map(|line| line.ts_ms).collect();
+        assert_eq!(times, [100.0, 600.0, 2_100.0, 3_005.0, 3_500.0]);
+    }
+}
+
 #[test]
 fn resize_after_scrolling_does_not_repeat_lines() {
     // With a ConPTY that does not react at all, and without one.
@@ -1711,6 +1765,45 @@ fn lines_keep_their_time_if_a_row_above_them_changes() {
         let time = |text: &str| lines.iter().find(|line| line.0 == text).unwrap().2;
         assert_eq!([time("b"), time("done"), time("end")], [1_000.0; 3]);
     }
+}
+
+/// The steps of a build below a header with a clock, each row written on its own as
+/// `docker build` does. Output of the running step is overwritten with blanks.
+#[test]
+fn a_header_with_a_clock_stays_above_the_steps() {
+    let frames: [(f64, &[&str]); 6] = [
+        (100.0, &["[+] 0.1s", "=> a"]),
+        (800.0, &["[+] 0.8s", "=> a done", "=> b"]),
+        (900.0, &["[+] 0.9s", "=> a done", "=> b done", "=> run"]),
+        (1_900.0, &["[+] 1.9s", "=> a done", "=> b done", "=> run", "=> # out 1", "=> # out 2"]),
+        (3_900.0, &["[+] 3.9s", "=> a done", "=> b done", "=> run done", "=> export"]),
+        (4_300.0, &["[+] 4.3s", "=> a done", "=> b done", "=> run done", "=> export done"]),
+    ];
+    let mut rig = Rig::new(Display::Live);
+    let mut drawn = 0;
+    for (ms, rows) in frames {
+        task_frame(drawn, rows).iter().for_each(|row| rig.feed(ms, row.as_bytes()));
+        drawn = rows.len();
+    }
+    let lines = rig.finish(5_000.0);
+    assert_eq!(texts(&lines), frames[5].1);
+    let waited = lines.iter().max_by(|a, b| a.delta_ms.total_cmp(&b.delta_ms)).unwrap();
+    assert_eq!((&waited.text[..], waited.ts_ms), ("=> run done", 3_900.0));
+}
+
+/// Writes for a frame in the place of `drawn` rows, which are wiped with blanks.
+pub(super) fn task_frame<T: std::fmt::Display>(drawn: usize, rows: &[T]) -> Vec<String> {
+    let mut writes = Vec::new();
+    if drawn > 0 {
+        writes.push(format!("\x1b[{drawn}A\r"));
+    }
+    writes.extend(rows.iter().map(|row| format!("{:<1$}\r\n", row.to_string(), INNER - 1)));
+    let rest = drawn.saturating_sub(rows.len());
+    if rest > 0 {
+        writes.extend(vec![format!("{}\r\n", " ".repeat(INNER - 1)); rest]);
+        writes.push(format!("\x1b[{rest}A\r"));
+    }
+    writes
 }
 
 /// What a runner of tests shows while it works: results above, a status with an empty row

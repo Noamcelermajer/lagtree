@@ -31,6 +31,7 @@ First release. `lagtree -- <command>` runs a command, shows where its time goes 
 - On Windows without a pseudo terminal, Ctrl+C within about a tenth of a second after the start can be lost. Press it again.
 - Commands with arguments that are not valid Unicode are refused.
 - Work that is handed to a program outside the process tree, such as a build server or container daemon that was already running, does not show up.
+- On Windows, CPU time is counted in steps of about 16 ms. It is rough for processes that use less than about 100 ms, and 0 ms can mean less than one step.
 - The CPU time within a stall, and the shading of the bars, come from samples taken about every 50 ms. Both are rough for very short waits and processes.
 - A process that was running during a stall is not necessarily its cause. lagtree reports what overlapped, not why it was slow. It names idle servers and wrappers after the programs that worked or were waited for, but that is a judgement from CPU use and process times.
 - I/O means bytes passed through read and write calls on Windows and Linux, but disk traffic on macOS. The numbers are not comparable between these systems. Most network traffic is not counted.

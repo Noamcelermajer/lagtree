@@ -742,7 +742,10 @@ impl PtyTracker {
             .and_then(|old| self.rows.iter().rposition(|row| row.line == old.line))
             .map_or(0, |r| r + 1);
         for r in first..self.rows.len() {
-            if r >= old || !self.rows[r].is_older_than(ms) {
+            let row = &self.rows[r];
+            // A line above one that stays cannot be moved behind it.
+            let keeps_place = r < old && row.line.is_some_and(|id| self.rec.has_text(id));
+            if r >= old || !(keeps_place || row.is_older_than(ms)) {
                 self.uncommit_row(r);
             }
         }
@@ -1032,12 +1035,20 @@ impl PtyTracker {
             let first = self.rows.iter().position(|row| row.line == Some(id));
             (String::new(), true, first.unwrap_or(0))
         };
+        let mut uncovered = false;
         for row in self.rows.iter().skip(first) {
-            if !wraps || row.line != Some(id) || text.len() > MAX_WRAPPED_TEXT {
+            // ConPTY does not wrap the rows again that come back from under a pane.
+            let goes_on = wraps || (uncovered && row.cont);
+            if !goes_on || row.line != Some(id) || text.len() > MAX_WRAPPED_TEXT {
                 break;
             }
             append_row(&mut text, &row.plain);
             wraps = row.wraps;
+            uncovered = row.pane_gone_ms == Some(row.changed_ms);
+        }
+        if uncovered && text.trim_end().is_empty() {
+            // What was recorded is the text of the pane, the line under it is empty.
+            self.rec.clear_text(id);
         }
         self.rec.set_text(id, &text);
     }
@@ -1068,7 +1079,8 @@ impl PtyTracker {
             if !self.row_above(r).0 && !self.rows[r].is_late() {
                 let (first, ms) = self.first_drawn_with(r);
                 self.uncommit(first, ms);
-                (r, next) = (first, first + 1);
+                r = (first..r).find(|&above| !self.rows[above].committed).unwrap_or(r);
+                next = r + 1;
             }
             let (cont, line) = self.row_above(r);
             let mut row = std::mem::take(&mut self.rows[r]);
@@ -1381,6 +1393,8 @@ impl PtyTracker {
                     } else {
                         now_ms
                     },
+                    // A line that is known already is not a part of what is printed next.
+                    ended_ms: if committed { now_ms } else { 0.0 },
                     redraws: if l == cursor_line { open.redraws } else { 0 },
                     // What is left of the status line has to go.
                     dirty: !committed && (r == cursor || !blank),

@@ -169,6 +169,13 @@ impl Recorder {
         }
     }
 
+    /// The text was not that of the line.
+    pub fn clear_text(&mut self, id: LineId) {
+        if let Some(line) = self.get_mut(id) {
+            line.text.clear();
+        }
+    }
+
     /// The line was erased or overwritten after it was completed.
     pub fn redrawn(&mut self, id: LineId) {
         if let Some(line) = self.get_mut(id) {

@@ -103,7 +103,8 @@ lines matter to you.
 | `lagtree last --svg report.svg` | Save the report as an image |
 | `lagtree last --md` | Print the report as Markdown for a pull request |
 | `lagtree --runs 5 --warmup 1 -- <command>` | Measure several runs and keep the median one |
-| `lagtree --summary-only -- <command>` | Hide the delays and show only the report |
+| `lagtree --no-gutter -- <command>` | Show the output without the delays, then the report |
+| `lagtree --summary-only -- <command>` | Hide the output of the command and show only the report |
 
 Run `lagtree --help` for all options. The exit code is the command's own, so lagtree can stay in scripts.
 
@@ -156,7 +157,7 @@ The report names the method it used, because they are not equally precise.
 | Method | Job object with completion port | `/proc`, read every 5 ms | `libproc`, read every 5 ms |
 | Finds very short processes | Yes, the system announces each one | Can miss those shorter than about 5 ms | Can miss those shorter than about 5 ms |
 | Start and end times | Exact | Start exact to 10 ms, end to about 5 ms | Start exact, end to about 5 ms |
-| CPU time and peak memory | Exact, at exit | Last reading before exit | Last reading before exit; unknown for processes of other users, such as `sudo` |
+| CPU time and peak memory | Read at exit: peak memory exact, CPU time in steps of about 16 ms | Last reading before exit | Last reading before exit; unknown for processes of other users, such as `sudo` |
 | I/O | Bytes passed through read and write calls: files and pipes, but hardly any network traffic | Same | Disk only |
 
 - On Linux and macOS the totals for the whole command come from the operating system, so CPU time is

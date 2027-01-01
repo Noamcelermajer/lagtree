@@ -1081,8 +1081,9 @@ pub(super) fn wall_verdict(wall: &Delta) -> String {
     }
     let word = if change < 0.0 { "faster" } else { "slower" };
     match wall.percent() {
-        Some(p) => format!("{size} {word} ({})", percent_change(p)),
-        None => format!("{size} {word}"),
+        // `+0.0%` says nothing.
+        Some(p) if p.abs() >= 0.05 => format!("{size} {word} ({})", percent_change(p)),
+        _ => format!("{size} {word}"),
     }
 }
 

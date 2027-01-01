@@ -283,9 +283,7 @@ fn heights(lane: &Lane, scale: &Scale, cpus: u32) -> (Vec<f64>, Vec<f64>) {
     let load = analyze::load(lane, scale.wall_ms, cpus, slices);
     let slice = |(running, load): (f32, Option<f32>)| {
         let Some(load) = load else { return (0.0, 0.0) };
-        // Both are shares of the most that this lane ever had at once, so that this is
-        // the load of the processes that ran in this slice.
-        let load = f64::from(load / running).min(1.0);
+        let load = f64::from(load);
         // Without overlaps, slices that are covered partly are no reason for a lower bar.
         let running = if lane.most_at_once == 1 { 1.0 } else { f64::from(running) };
         // A lone process among hundreds counts as well, it may be the one to wait for.

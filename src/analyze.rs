@@ -485,16 +485,23 @@ fn spread(
 }
 
 /// How hard a lane worked in each of `buckets` equal slices of the run: the CPU time it
-/// used, divided by what it could have used. That is one core for each of the most
-/// processes it ever had at once, as far as the machine has that many. `None` where no
-/// process of the lane ran.
+/// used, divided by what the processes that ran in the slice could have used with one core
+/// each, as far as the machine has that many. `None` where no process of the lane ran.
 pub fn load(lane: &Lane, wall_ms: f64, cpus: u32, buckets: usize) -> Vec<Option<f32>> {
-    let cores = lane.most_at_once.clamp(1, cpus.max(1) as usize);
-    let possible_ms = sane_ms(wall_ms) / buckets as f64 * cores as f64;
-    let parts = lane.cpu_pieces.iter().map(|p| (p.start_ms, p.end_ms, p.cpu_ms));
-    // A process with several threads can use more than the one core it is granted here.
-    let share = |cpu_ms: f64| (cpu_ms / possible_ms).min(1.0) as f32;
-    spread(parts, wall_ms, buckets).into_iter().map(|cpu_ms| cpu_ms.map(share)).collect()
+    let most_ms = sane_ms(wall_ms) / buckets as f64 * f64::from(cpus.max(1));
+    let running = lane.intervals.iter().map(|&(start, end)| (start, end, end - start));
+    let used = lane.cpu_pieces.iter().map(|p| (p.start_ms, p.end_ms, p.cpu_ms));
+    let share = |(running_ms, cpu_ms): (Option<f64>, Option<f64>)| {
+        let (possible_ms, cpu_ms) = (running_ms?.min(most_ms), cpu_ms.unwrap_or(0.0));
+        // Several threads can use more than the one core that a process is granted here,
+        // and a process can be too short to measure.
+        Some(if cpu_ms < possible_ms { cpu_ms / possible_ms } else { 1.0 } as f32)
+    };
+    spread(running, wall_ms, buckets)
+        .into_iter()
+        .zip(spread(used, wall_ms, buckets))
+        .map(share)
+        .collect()
 }
 
 /// The average number of running processes in each of `buckets` equal slices of the run,
@@ -963,9 +970,9 @@ mod tests {
         for (got, want) in got[1..9].iter().zip(&want[1..]) {
             assert!((got.unwrap() - want).abs() < 1e-6, "{got:?} instead of {want}");
         }
-        // The first and the last slice are only half covered.
+        // Only the time in which it ran counts in the first and the last slice.
         let coarse: Vec<f32> = load(&lane, 100.0, 8, 5).into_iter().flatten().collect();
-        assert_eq!(coarse, [0.5, 1.0, 0.0, 0.25, 0.25]);
+        assert_eq!(coarse, [1.0, 1.0, 0.0, 0.25, 0.5]);
     }
 
     #[test]
@@ -983,9 +990,17 @@ mod tests {
         let lane = waterfall(&trace_of(all, 100.0), true, 0).lanes.remove(1);
         assert_eq!((lane.count, lane.most_at_once), (5, 4));
         let on = |cpus| load(&lane, 100.0, cpus, 4);
-        assert_eq!(on(8), [Some(1.0), Some(1.0), Some(0.25), Some(0.25)]);
-        assert_eq!(on(2), [Some(1.0), Some(1.0), Some(0.5), Some(0.5)]);
+        // The last one keeps its core busy, although it is alone.
+        assert_eq!(on(8), [Some(1.0); 4]);
         assert_eq!(on(0), [Some(1.0); 4]);
+
+        let lazy = |id| sampled(span(id, Some(1), "cc", 0.0, 100.0), 25.0, &[]);
+        let mut all = vec![idle(span(1, None, "make", 0.0, 100.0))];
+        all.extend((2..10).map(lazy));
+        let lane = waterfall(&trace_of(all, 100.0), true, 0).lanes.remove(1);
+        // Eight processes at a quarter of a core each are all that two cores can do.
+        let on = |cpus| load(&lane, 100.0, cpus, 2);
+        assert_eq!((on(8), on(2)), (vec![Some(0.25); 2], vec![Some(1.0); 2]));
     }
 
     #[test]
@@ -995,7 +1010,7 @@ mod tests {
         assert_eq!(load(&threads, 100.0, 8, 2), [Some(1.0), None]);
         let blip = one(sampled(span(1, None, "x", 75.0, 75.0), 5.0, &[]));
         assert_eq!(blip.most_at_once, 1);
-        assert_eq!(load(&blip, 100.0, 8, 4), [None, None, None, Some(0.2)]);
+        assert_eq!(load(&blip, 100.0, 8, 4), [None, None, None, Some(1.0)]);
     }
 
     #[test]

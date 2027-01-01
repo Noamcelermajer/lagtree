@@ -90,20 +90,8 @@ pub(super) use system::console_code_page;
 
 #[cfg(windows)]
 mod system {
+    use windows_sys::Win32::Globalization::{IsDBCSLeadByteEx, MultiByteToWideChar};
     use windows_sys::Win32::System::Console::GetConsoleOutputCP;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn IsDBCSLeadByteEx(code_page: u32, byte: u8) -> i32;
-        fn MultiByteToWideChar(
-            code_page: u32,
-            flags: u32,
-            bytes: *const u8,
-            bytes_len: i32,
-            wide: *mut u16,
-            wide_len: i32,
-        ) -> i32;
-    }
 
     pub fn console_code_page() -> u32 {
         // SAFETY: takes no arguments and returns 0 without a console.

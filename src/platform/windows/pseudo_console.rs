@@ -4,6 +4,7 @@ use std::io;
 use std::sync::{Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Globalization::GetOEMCP;
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, GetConsoleOutputCP, ResizePseudoConsole, COORD, HPCON,
 };
@@ -15,12 +16,6 @@ use super::process::{exit_code, AttributeList, Suspended, Target};
 
 /// Setting the code page takes about 50 ms. A virus scanner can make it much slower.
 const CODE_PAGE_MAX_MS: u32 = 3_000;
-
-#[link(name = "kernel32")]
-extern "system" {
-    /// The code page that new consoles start with.
-    fn GetOEMCP() -> u32;
-}
 
 /// Dropping it closes the console and everything attached to it.
 pub(super) struct PseudoConsole {
@@ -74,7 +69,8 @@ impl PseudoConsole {
     /// Use the code page of the user's console, which may have been changed with
     /// `chcp 65001`. Programs that write bytes instead of characters depend on it.
     pub fn adopt_code_page(&self) -> io::Result<()> {
-        // SAFETY: plain calls without arguments. The first one returns 0 without a console.
+        // SAFETY: plain calls without arguments. The first one returns 0 without a console,
+        // the second one is what new consoles start with.
         let (users, default) = unsafe { (GetConsoleOutputCP(), GetOEMCP()) };
         if users == 0 || users == default {
             return Ok(());

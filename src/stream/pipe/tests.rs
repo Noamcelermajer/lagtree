@@ -43,7 +43,8 @@ impl Rig {
     }
 
     fn output(&self) -> String {
-        String::from_utf8(self.written.lock().unwrap().clone()).unwrap()
+        // A status may be drawn between two halves of a character.
+        String::from_utf8_lossy(&self.written.lock().unwrap()).into_owned()
     }
 
     /// Everything a terminal shows, including what scrolled off.

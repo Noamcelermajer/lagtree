@@ -1096,7 +1096,7 @@ fn random_output_matches_a_plain_terminal() {
         "0123456789012345678901234567890123456789",
         "the quick brown fox jumps over",
     ];
-    for seed in 0..40 {
+    let check = |seed: u64| {
         let mut random = Random::new(seed);
         let text: String = (0..120).map(|_| pieces[random.below(pieces.len())]).collect();
         let want = reference(text.as_bytes());
@@ -1111,5 +1111,11 @@ fn random_output_matches_a_plain_terminal() {
             rig.finish(1e6);
             assert_eq!(rig.text_rows(), want, "seed {seed}: {text:?}");
         }
-    }
+    };
+    // In four threads, because every seed is replayed with many ways to split the output.
+    std::thread::scope(|scope| {
+        for first in 0..4 {
+            scope.spawn(move || (first..40).step_by(4).for_each(check));
+        }
+    });
 }

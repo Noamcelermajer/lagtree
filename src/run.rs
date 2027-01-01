@@ -112,11 +112,12 @@ fn start_failure(program: &str, error: &io::Error) -> Failure {
     let code = match error.kind() {
         io::ErrorKind::NotFound => COMMAND_NOT_FOUND,
         io::ErrorKind::PermissionDenied => COMMAND_NOT_EXECUTABLE,
+        io::ErrorKind::Interrupted => INTERRUPTED,
         _ => LAGTREE_FAILED,
     };
     let reason = error.to_string();
-    let message =
-        if reason.contains(program) { reason } else { format!("cannot run {program}: {reason}") };
+    let says_it_all = reason.contains(program) || code == INTERRUPTED;
+    let message = if says_it_all { reason } else { format!("cannot run {program}: {reason}") };
     Failure { code, message }
 }
 
@@ -391,6 +392,8 @@ mod tests {
         let denied = failure(io::ErrorKind::PermissionDenied, "access denied");
         assert_eq!((denied.code, denied.message.as_str()), (126, "cannot run foo: access denied"));
         assert_eq!(failure(io::ErrorKind::InvalidInput, "contains NUL").code, 125);
+        let stopped = failure(io::ErrorKind::Interrupted, "interrupted");
+        assert_eq!((stopped.code, stopped.message.as_str()), (130, "interrupted"));
     }
 
     #[test]

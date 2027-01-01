@@ -6,6 +6,7 @@
 //! emulation of a PTY/ConPTY stream.
 
 mod ansi;
+mod codepage;
 mod gutter;
 mod pipe;
 mod pty;
@@ -15,8 +16,9 @@ mod sgr;
 #[cfg(test)]
 mod test_util;
 
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 
+use self::codepage::{CodePage, Decoder};
 use crate::model::{IoMode, RunOptions, StreamKind, TimedLine};
 
 pub use ansi::{strip_ansi, truncate_display_width};
@@ -84,32 +86,53 @@ pub(crate) struct Sink {
     pub is_terminal: bool,
     /// The terminal can answer queries: what it sends reaches the child.
     pub answers: bool,
-    /// Incomplete UTF-8 sequence held back from a Windows console.
-    tail: Vec<u8>,
+    code_page: CodePage,
+    decoder: Decoder,
+    /// Nobody reads what is written here any more.
+    gone: bool,
 }
 
 impl Sink {
     pub fn new(out: Box<dyn Write + Send>, display: Display, is_terminal: bool) -> Self {
-        Self { out, display, is_terminal, answers: is_terminal, tail: Vec::new() }
+        Self {
+            out,
+            display,
+            is_terminal,
+            answers: is_terminal,
+            code_page: codepage::console_code_page,
+            decoder: Decoder::default(),
+            gone: false,
+        }
+    }
+
+    /// Only text can be written, files and pipes get the bytes as they are.
+    fn wants_text(&self) -> bool {
+        cfg!(windows) && self.is_terminal
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.gone {
             return;
         }
-        // A closed stdout (`lagtree -- x | head`) must not abort the measurement,
-        // so write errors are ignored here.
-        if cfg!(windows) && self.is_terminal {
-            // Rust refuses to write invalid UTF-8 to a Windows console.
-            self.tail.extend_from_slice(bytes);
-            let rest = self.tail.split_off(ansi::complete_utf8_len(&self.tail));
-            let ready = std::mem::replace(&mut self.tail, rest);
-            let _ = self.out.write_all(String::from_utf8_lossy(&ready).as_bytes());
+        let result = if self.wants_text() {
+            let text = self.decoder.push(bytes, self.code_page);
+            self.out.write_all(text.as_bytes())
         } else {
-            let _ = self.out.write_all(bytes);
+            self.out.write_all(bytes)
+        };
+        // A full disk is no reason to stop measuring. But if the reader has left, as in
+        // `lagtree -- x | head`, the command has to find out: it may never end otherwise.
+        // See `OutputHandler::reader_gone`.
+        if let Err(e) = result.and_then(|()| self.out.flush()) {
+            self.gone = is_broken_pipe(&e);
         }
-        let _ = self.out.flush();
     }
+}
+
+fn is_broken_pipe(e: &io::Error) -> bool {
+    const ERROR_NO_DATA: i32 = 232;
+    e.kind() == io::ErrorKind::BrokenPipe
+        || (cfg!(windows) && e.raw_os_error() == Some(ERROR_NO_DATA))
 }
 
 fn display_for(opts: &RunOptions, is_terminal: bool) -> Display {

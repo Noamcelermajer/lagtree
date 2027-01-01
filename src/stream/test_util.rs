@@ -30,6 +30,26 @@ impl Write for Buffer {
     }
 }
 
+/// A writer that fails with the error that this function makes.
+pub struct Failing(pub fn() -> io::Error);
+
+impl Write for Failing {
+    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+        Err(self.0())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Errors of a write, and whether they mean that the reader has left.
+pub const WRITE_ERRORS: [(fn() -> io::Error, bool); 3] = [
+    (|| io::ErrorKind::BrokenPipe.into(), true),
+    (|| io::Error::from_raw_os_error(232), cfg!(windows)),
+    (|| io::ErrorKind::StorageFull.into(), false),
+];
+
 pub fn options(term_cols: u16, term_rows: u16) -> RunOptions {
     RunOptions {
         command: Vec::new(),

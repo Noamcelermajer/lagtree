@@ -3,13 +3,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::super::test_util::{options, Buffer, Random};
+use super::super::test_util::{self, options, Buffer, Random};
 use super::*;
 use crate::model::TimedLine;
 
 const COLS: u16 = 50;
-const ROWS: u16 = 8;
-const INNER: usize = (COLS - GUTTER_WIDTH) as usize;
+pub(super) const ROWS: u16 = 8;
+pub(super) const INNER: usize = (COLS - GUTTER_WIDTH) as usize;
 
 /// The user's terminal, with everything that scrolled off its top.
 #[derive(Default)]
@@ -26,7 +26,7 @@ impl vt100::Callbacks for Scrollback {
     }
 }
 
-struct Terminal {
+pub(super) struct Terminal {
     parser: vt100::Parser<Scrollback>,
 }
 
@@ -39,7 +39,7 @@ impl Terminal {
     }
 
     /// All rows from the first one ever written to the last one with text.
-    fn rows(&self) -> Vec<String> {
+    pub fn rows(&self) -> Vec<String> {
         let (_, cols) = self.parser.screen().size();
         let mut all = self.parser.callbacks().0.clone();
         all.extend(self.parser.screen().rows(0, cols.get()).map(|row| row.trim_end().to_string()));
@@ -50,14 +50,14 @@ impl Terminal {
     }
 }
 
-struct Rig {
+pub(super) struct Rig {
     tracker: PtyTracker,
     written: Arc<Mutex<Vec<u8>>>,
-    terminal: Terminal,
+    pub terminal: Terminal,
 }
 
 impl Rig {
-    fn new(display: Display) -> Self {
+    pub fn new(display: Display) -> Self {
         Self::sized(display, COLS, ROWS)
     }
 
@@ -70,12 +70,12 @@ impl Rig {
         Self { tracker: PtyTracker::new(&opts, sink), written, terminal: Terminal::new(cols, rows) }
     }
 
-    fn feed(&mut self, now_ms: f64, bytes: &[u8]) {
+    pub fn feed(&mut self, now_ms: f64, bytes: &[u8]) {
         self.tracker.on_bytes(StreamKind::Pty, now_ms, bytes);
         self.flush();
     }
 
-    fn tick(&mut self, now_ms: f64, active: &str) {
+    pub fn tick(&mut self, now_ms: f64, active: &str) {
         self.tracker.on_tick(now_ms, &|| active.to_string());
         self.flush();
     }
@@ -93,7 +93,7 @@ impl Rig {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    fn finish(&mut self, now_ms: f64) -> Vec<TimedLine> {
+    pub fn finish(&mut self, now_ms: f64) -> Vec<TimedLine> {
         self.tracker.finish(now_ms);
         self.flush();
         self.tracker.take_output().lines
@@ -481,6 +481,211 @@ fn time_belongs_to_the_line_that_was_waited_for() {
             ("100%", 7_000.0, 2_500.0, 1),
         ]
     );
+}
+
+/// Feed each text at its time and return `(text, time, delta)` of every recorded line.
+fn timed(rig: &mut Rig, writes: &[(f64, &str)]) -> Vec<(String, f64, f64)> {
+    writes.iter().for_each(|(ms, text)| rig.feed(*ms, text.as_bytes()));
+    let lines = rig.finish(writes.last().unwrap().0);
+    lines.into_iter().map(|l| (l.text, l.ts_ms, l.delta_ms)).collect()
+}
+
+fn line(text: &str, ts_ms: f64, delta_ms: f64) -> (String, f64, f64) {
+    (text.to_string(), ts_ms, delta_ms)
+}
+
+/// Sequences ConPTY sends when a wrapped spinner is replaced: it prints over the old rows.
+#[test]
+fn a_line_printed_over_a_wrapped_one_does_not_continue() {
+    let long = "p".repeat(INNER + 5);
+    let full = "d".repeat(INNER);
+    let blanks = " ".repeat(INNER);
+    for (over, want) in [
+        (format!("\x1b[2;1H{blanks}\r\n\x1b[K\x1b[2;1Hdone\r\n"), "done"),
+        (format!("\x1b[2;1H{full}\r\n\x1b[K"), &full),
+        (format!("\x1b[2;1H{full}\x1b[m\r\n\x1b[K"), &full),
+    ] {
+        let writes = [(0.0, "start\r\n"), (100.0, &long), (200.0, &over), (900.0, "next\r\n")];
+        let mut rig = Rig::new(Display::Live);
+        let lines = timed(&mut rig, &writes);
+        let want_lines =
+            [line("start", 0.0, 0.0), line(want, 200.0, 200.0), line("next", 900.0, 700.0)];
+        assert_eq!(lines, want_lines);
+        let rows = [" +0.00s │ start", &format!(" +0.20s │ {want}"), " +0.70s │ next"];
+        assert_eq!(rig.terminal.rows(), rows);
+    }
+}
+
+#[test]
+fn a_line_can_wrap_between_blanks_and_colours() {
+    let row = format!("{}image:latest", "c".repeat(INNER - 2) + "     ");
+    check(format!("{row}\r\nnext\r\n").as_bytes(), &[&row, "next"]);
+    let full = "x".repeat(INNER);
+    let (lines, _) = run_split(format!("{full}\x1b[31my\x1b[0m\r\nnext\r\n").as_bytes());
+    assert_eq!(lines, [&format!("{full}y"), "next"]);
+}
+
+/// @clack/prompts, listr2 and others leave the cursor below the line they redraw.
+#[test]
+fn time_belongs_to_the_last_change_of_the_newest_line() {
+    let mut rig = Rig::new(Display::Live);
+    let writes = [
+        (100.0, "intro\r\n"),
+        (200.0, "Installing\r\n\r\n"),
+        (1_700.0, "\x1b[2A\x1b[JInstalling.\r\n\r\n"),
+        (3_200.0, "\x1b[2A\x1b[JInstalled\r\n|\r\nbye\r\n"),
+    ];
+    let lines = timed(&mut rig, &writes);
+    let want = [
+        line("intro", 100.0, 100.0),
+        line("Installed", 3_200.0, 3_100.0),
+        line("|", 3_200.0, 0.0),
+        line("bye", 3_200.0, 0.0),
+    ];
+    assert_eq!(lines, want);
+    let rows = [" +0.10s │ intro", " +3.10s │ Installed", " +0.00s │ |", " +0.00s │ bye"];
+    assert_eq!(rig.terminal.rows(), rows);
+}
+
+#[test]
+fn a_line_drawn_again_unchanged_keeps_its_time() {
+    let mut rig = Rig::new(Display::Live);
+    let writes = [
+        (10.0, "hint\r\n"),
+        (3_000.0, "\x1b[A\x1b[K"),
+        (3_001.0, "hint\r\n"),
+        (3_500.0, "end\r\n"),
+    ];
+    let want = [line("hint", 10.0, 10.0), line("end", 3_500.0, 3_490.0)];
+    assert_eq!(timed(&mut rig, &writes), want);
+}
+
+/// The time of a wrapped line is shown in its first row.
+#[test]
+fn a_change_in_a_later_row_counts_for_the_whole_line() {
+    let long = "w".repeat(INNER);
+    let mut rig = Rig::new(Display::Live);
+    let begin = format!("{long}10%");
+    let lines = timed(&mut rig, &[(100.0, &begin), (2_100.0, "\r99%\r\n"), (2_200.0, "end\r\n")]);
+    assert_eq!(lines, [line(&format!("{long}99%"), 2_100.0, 2_100.0), line("end", 2_200.0, 100.0)]);
+    assert_eq!(rig.terminal.rows()[0], format!(" +2.10s │ {long}"));
+}
+
+#[test]
+fn an_erased_row_of_a_wrapped_line_has_no_gutter() {
+    let mut rig = Rig::new(Display::Live);
+    rig.feed(0.0, format!("{}\r\n", "w".repeat(INNER + 5)).as_bytes());
+    assert_eq!(rig.terminal.rows()[1], "        │ wwwww");
+    rig.feed(0.0, b"\x1b[A\x1b[2K");
+    assert_eq!(rig.terminal.rows().len(), 1);
+}
+
+/// Erasing everything below the cursor also happens when a spinner redraws the first row.
+#[test]
+fn a_redraw_at_the_top_is_not_a_cleared_screen() {
+    let spinner = |i: i32| format!("\x1b[1G\x1b[J* loading {i}");
+    let prompt = |i: i32| match i {
+        0 => "? pick one\r\n  choice 0\r\n".to_string(),
+        _ => format!("\x1b[2A\x1b[1G\x1b[J? pick one\r\n  choice {i}\r\n"),
+    };
+    let mut rigs = [Rig::new(Display::Live), Rig::new(Display::Live)];
+    for i in 0..5 {
+        rigs[0].feed(1_200.0 * f64::from(i), spinner(i).as_bytes());
+        rigs[1].feed(1_200.0 * f64::from(i), prompt(i).as_bytes());
+    }
+    rigs[0].feed(6_000.0, b"\x1b[1G\x1b[Jdone\r\n");
+    let lines = rigs[0].finish(6_000.0);
+    assert_eq!((texts(&lines), lines[0].delta_ms), (vec!["done"], 6_000.0));
+    assert_eq!(rigs[0].text_rows(), ["done"]);
+    assert_eq!(texts(&rigs[1].finish(6_000.0)), ["? pick one", "  choice 4"]);
+    assert_eq!(rigs[1].text_rows(), ["? pick one", "  choice 4"]);
+}
+
+#[test]
+fn sequences_the_emulator_does_not_know() {
+    assert_eq!(run_split(b"a\x1b[sfoo\x1b[uX\r\n").0, ["aXoo"]);
+    let (lines, rows) = run_split(b"a\x1bDb\x1bEc\r\n");
+    assert_eq!(
+        (lines, rows),
+        (vec!["a".into(), " b".into(), "c".into()], vec!["a".into(), " b".into(), "c".into()])
+    );
+}
+
+#[test]
+fn bells_and_titles_reach_the_terminal() {
+    for conpty in [false, true] {
+        let mut rig = Rig::new(Display::Live);
+        rig.tracker.conpty = conpty;
+        let mut out = String::new();
+        for part in ["a\x07b\x1b]0;my ti", "tle\x07c\r\n"] {
+            rig.tracker.on_bytes(StreamKind::Pty, 0.0, part.as_bytes());
+            out.push_str(&rig.flush());
+        }
+        let title = out.matches("\x1b]2;my title\x07").count();
+        // A ConPTY also announces titles of its own.
+        assert_eq!(title, usize::from(!conpty));
+        assert_eq!(out.replace("\x1b]2;my title\x07", "").matches('\x07').count(), 1);
+    }
+}
+
+/// Many programs leave the alternate screen first and reset the rest afterwards.
+#[test]
+fn what_a_full_screen_program_switched_on_is_switched_off() {
+    let on = "\x1b[?1049h\x1b[22;0;0t\x1b[>4;2m\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1004h\x1b[6 qUI";
+    let off =
+        "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1004l\x1b[0 q\x1b[23;0;0t\x1b[>4;0m";
+    let undone = [
+        "\x1b[?1000l",
+        "\x1b[?1002l",
+        "\x1b[?1003l",
+        "\x1b[?1015l",
+        "\x1b[?1004l",
+        "\x1b[0 q",
+        "\x1b[23;0t",
+        "\x1b[>4m",
+    ];
+    let leave = "\x1b[?1049l";
+    let run = |parts: &[&str]| {
+        let mut rig = Rig::new(Display::Live);
+        let mut outputs = Vec::new();
+        for part in parts {
+            rig.tracker.on_bytes(StreamKind::Pty, 0.0, part.as_bytes());
+            outputs.push(rig.flush());
+        }
+        rig.tracker.finish(1.0);
+        outputs.push(rig.flush());
+        outputs
+    };
+    // Afterwards, in the program's own time.
+    let out = run(&[on, leave, off]);
+    for code in undone {
+        assert!(!out[1].contains(code) && out[2].contains(code), "{code:?}");
+    }
+    // Never, or the program dies.
+    for parts in [vec![on, leave], vec![on]] {
+        let out = run(&parts);
+        for code in undone {
+            assert!(out.last().unwrap().contains(code), "{code:?} in {out:?}");
+        }
+    }
+    // Before, so there is nothing left to do.
+    let out = run(&[on, off, leave]);
+    for code in undone {
+        assert!(!out[2].contains(code) && !out[3].contains(code), "{code:?}");
+    }
+}
+
+#[test]
+fn a_reader_that_is_gone_is_noticed() {
+    for (error, gone) in test_util::WRITE_ERRORS {
+        let sink = Sink::new(Box::new(test_util::Failing(error)), Display::Log, false);
+        let mut tracker = PtyTracker::new(&options(COLS, ROWS), sink);
+        assert!(!tracker.reader_gone(StreamKind::Pty));
+        tracker.on_bytes(StreamKind::Pty, 0.0, b"one\r\n");
+        assert_eq!(tracker.reader_gone(StreamKind::Pty), gone);
+        tracker.finish(1.0);
+        assert_eq!(texts(&tracker.take_output().lines), ["one"]);
+    }
 }
 
 #[test]

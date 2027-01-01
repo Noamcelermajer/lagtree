@@ -1,7 +1,7 @@
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
-use super::super::test_util::{options, Buffer, Random};
+use super::super::test_util::{self, options, Buffer, Random};
 use super::*;
 use crate::model::TimedLine;
 
@@ -353,5 +353,88 @@ fn raw_terminal_gets_a_missing_newline_once() {
         parts.iter().for_each(|(s, t)| rig.feed(*s, 0.0, t.as_bytes()));
         rig.finish(0.0);
         assert_eq!(rig.output(), want);
+    }
+}
+
+#[test]
+fn a_reader_that_is_gone_is_noticed_per_stream() {
+    for (error, gone) in test_util::WRITE_ERRORS {
+        for display in [Display::Raw, Display::Log] {
+            let (err, _) = Buffer::new();
+            let out = Sink::new(Box::new(test_util::Failing(error)), display, false);
+            let err = Sink::new(Box::new(err), display, false);
+            let mut tracker = PipeTracker::new(&options(COLS, 10), out, err);
+            tracker.on_bytes(ERR, 0.0, b"err\n");
+            assert!(!tracker.reader_gone(OUT) && !tracker.reader_gone(ERR));
+            tracker.on_bytes(OUT, 0.0, b"out\n");
+            assert_eq!((tracker.reader_gone(OUT), tracker.reader_gone(ERR)), (gone, false));
+            assert_eq!(texts(&tracker.take_output().lines), ["err", "out"]);
+        }
+    }
+}
+
+/// A Chinese console, and a tool that does not write UTF-8.
+#[cfg(windows)]
+mod code_page {
+    use super::*;
+
+    /// "hello" in code page 936.
+    const HELLO: &[u8] = b"\xc4\xe3\xba\xc3";
+
+    fn rig(display: Display, is_terminal: bool) -> Rig {
+        let mut rig = Rig::new(display);
+        for lane in &mut rig.tracker.lanes {
+            lane.sink.is_terminal = is_terminal;
+            lane.sink.code_page = || 936;
+        }
+        rig
+    }
+
+    #[test]
+    fn a_console_shows_the_text() {
+        let bytes = [HELLO, b" ok\r\n\xe4\xbd\xa0 utf-8\n"].concat();
+        let mut parts: Vec<Vec<&[u8]>> =
+            (1..bytes.len()).map(|i| vec![&bytes[..i], &bytes[i..]]).collect();
+        parts.push(bytes.chunks(1).collect());
+        for parts in parts {
+            for display in [Display::Live, Display::Raw] {
+                let mut rig = rig(display, true);
+                parts.iter().for_each(|p| rig.feed(OUT, 0.0, p));
+                assert_eq!(texts(&rig.finish(0.0)), ["你好 ok", "你 utf-8"]);
+                if display == Display::Live {
+                    assert_eq!(rig.screen(), [" +0.00s │ 你好 ok", " +0.00s │ 你 utf-8"]);
+                } else {
+                    assert_eq!(rig.output(), "你好 ok\r\n你 utf-8\n");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unfinished_lines_are_text_too() {
+        let mut rig = rig(Display::Live, true);
+        rig.feed(OUT, 0.0, &HELLO[..3]);
+        rig.tick(100.0);
+        assert_eq!(rig.screen(), [" +0.10s │ 你"]);
+        rig.feed(OUT, 200.0, &HELLO[3..]);
+        rig.tick(300.0);
+        assert_eq!(rig.screen(), [" +0.30s │ 你好"]);
+        // Too long to be kept back, and cut inside of a character.
+        rig.feed(OUT, 400.0, &HELLO.repeat(10));
+        rig.feed(OUT, 400.0, &HELLO[..1]);
+        rig.tick(500.0);
+        rig.feed(OUT, 600.0, &HELLO[1..]);
+        rig.feed(OUT, 600.0, b"\n");
+        assert_eq!(texts(&rig.finish(700.0)), ["你好".repeat(12)]);
+        assert!(rig.output().ends_with(&format!("{}\n", "你好".repeat(12))), "{}", rig.output());
+    }
+
+    #[test]
+    fn files_and_pipes_get_the_bytes() {
+        let mut rig = rig(Display::Log, false);
+        rig.feed(OUT, 0.0, HELLO);
+        assert_eq!(texts(&rig.finish(0.0)), ["你好"]);
+        let gutter = " +0.00s │ ".as_bytes();
+        assert_eq!(*rig.written.lock().unwrap(), [gutter, HELLO, b"\n"].concat());
     }
 }

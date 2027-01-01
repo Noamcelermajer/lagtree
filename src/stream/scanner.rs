@@ -34,8 +34,8 @@ pub(super) enum Seq {
     Query,
     /// Asks the terminal to change its size. ConPTY reports a resize this way.
     SetSize,
-    /// Focus reports on or off.
-    Focus(bool),
+    /// The emulator does not know this one, but these bytes do the same.
+    Alias(&'static [u8]),
     /// Windows' private win32-input-mode toggle.
     Win32Input,
 }
@@ -85,6 +85,11 @@ impl Scanner {
             State::Osc => b"\x1b]",
             State::Str => b"\x1b_",
         }
+    }
+
+    /// Not inside of a sequence or string.
+    pub fn is_idle(&self) -> bool {
+        self.state == State::Ground
     }
 
     pub fn step(&mut self, b: u8) -> Step {
@@ -141,14 +146,18 @@ impl Scanner {
             0x00..=0x2f => return Step::Hold,
             _ => State::Ground,
         };
+        let plain = self.sequence().len() == 2;
         match b {
             b'[' => return Step::Hold,
-            b'c' if self.sequence().len() == 2 => {
+            // Index and next line.
+            b'D' if plain => return Step::Seq(Seq::Alias(b"\n")),
+            b'E' if plain => return Step::Seq(Seq::Alias(b"\r\n")),
+            b'c' if plain => {
                 self.jumped = true;
                 self.region = false;
                 return Step::Seq(Seq::Reset);
             }
-            b'8' | b'M' | b'D' | b'E' => self.jumped = true,
+            b'8' | b'M' => self.jumped = true,
             _ => {}
         }
         Step::Seq(Seq::Other)
@@ -183,6 +192,9 @@ impl Scanner {
             (b'J', b"" | b"0") => Seq::EraseBelow,
             (b'J', b"2") => Seq::EraseAll,
             (b'n', b"5" | b"6") | (b'c', b"" | b"0") => Seq::Query,
+            // Save and restore the cursor. With parameters these are something else.
+            (b's', b"") => Seq::Alias(b"\x1b7"),
+            (b'u', b"") => Seq::Alias(b"\x1b8"),
             (b't', _) if body.starts_with(b"8;") => Seq::SetSize,
             (b'r', _) if !body.starts_with(b"?") => {
                 self.region = !body.is_empty();
@@ -204,9 +216,7 @@ impl Scanner {
         if has(b"6") {
             self.jumped = true;
         }
-        if modes == b"1004" {
-            Seq::Focus(on)
-        } else if has(b"9001") {
+        if has(b"9001") {
             Seq::Win32Input
         } else {
             Seq::Other
@@ -256,7 +266,14 @@ mod tests {
             (b"\x1b[>c", Seq::Other),
             (b"\x1b[8;30;100t", Seq::SetSize),
             (b"\x1b[18t", Seq::Other),
-            (b"\x1b[?1004h", Seq::Focus(true)),
+            (b"\x1bD", Seq::Alias(b"\n")),
+            (b"\x1bE", Seq::Alias(b"\r\n")),
+            (b"\x1b(E", Seq::Other),
+            (b"\x1b[s", Seq::Alias(b"\x1b7")),
+            (b"\x1b[u", Seq::Alias(b"\x1b8")),
+            (b"\x1b[1;40s", Seq::Other),
+            (b"\x1b[>1u", Seq::Other),
+            (b"\x1b[?u", Seq::Other),
             (b"\x1b[?9001h", Seq::Win32Input),
         ] {
             assert_eq!(seqs(bytes), [want], "{}", String::from_utf8_lossy(bytes));

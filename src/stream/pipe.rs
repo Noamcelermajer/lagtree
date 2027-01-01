@@ -4,9 +4,12 @@
 //! buffered until they are complete so that the gutter shows the right delta; very
 //! long lines and prompts without a newline are written through early.
 
+use std::borrow::Cow;
+
 use unicode_width::UnicodeWidthStr;
 
 use super::ansi::{strip_ansi, truncate_display_width};
+use super::codepage::{decode, Decoder};
 use super::gutter::{GutterStyle, GUTTER_WIDTH};
 use super::recorder::Recorder;
 use super::sgr::SgrState;
@@ -42,6 +45,8 @@ struct Lane {
     content_ms: f64,
     /// Colours that were active at the end of what was written.
     sgr: SgrState,
+    /// For a line that passes straight through to a console.
+    decoder: Decoder,
 }
 
 impl Lane {
@@ -59,6 +64,7 @@ impl Lane {
             started_ms: 0.0,
             content_ms: 0.0,
             sgr: SgrState::default(),
+            decoder: Decoder::default(),
         }
     }
 
@@ -68,6 +74,25 @@ impl Lane {
 
     fn guttered(&self) -> bool {
         matches!(self.sink.display, Display::Live | Display::Log)
+    }
+
+    /// What is written for a complete line. The gutter is UTF-8, so the encoding has to be
+    /// dealt with before the two are mixed.
+    fn complete_line(&self, line: Vec<u8>) -> Vec<u8> {
+        if self.sink.wants_text() {
+            decode(&line, self.sink.code_page).into_bytes()
+        } else {
+            line
+        }
+    }
+
+    /// The same for the next piece of a line that is not buffered.
+    fn next_piece<'a>(&mut self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.sink.wants_text() {
+            Cow::Owned(self.decoder.push(bytes, self.sink.code_page).into_bytes())
+        } else {
+            Cow::Borrowed(bytes)
+        }
     }
 }
 
@@ -129,22 +154,23 @@ impl PipeTracker {
         }
     }
 
-    /// Gutter plus the buffered part of the current line.
-    fn push_line_start(&self, i: usize, delta_ms: f64, out: &mut Vec<u8>) {
+    /// Gutter plus the beginning of a line.
+    fn push_line_start(&self, i: usize, delta_ms: f64, text: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(self.style.first(delta_ms).as_bytes());
         if self.style.color {
             self.lanes[i].sgr.write_to(out);
         }
-        out.extend_from_slice(&self.lanes[i].line);
+        out.extend_from_slice(text);
     }
 
     /// Stop buffering the current line and write what is there.
     fn start_streaming(&mut self, i: usize, now_ms: f64, out: &mut Vec<u8>) {
         self.claim_row(i, out);
-        self.push_line_start(i, self.rec.since_last(now_ms), out);
+        let line = std::mem::take(&mut self.lanes[i].line);
+        let text = self.lanes[i].next_piece(&line);
+        self.push_line_start(i, self.rec.since_last(now_ms), &text, out);
         let lane = &mut self.lanes[i];
-        let line = std::mem::take(&mut lane.line);
-        lane.sgr.scan(&line);
+        lane.sgr.scan(&text);
         lane.streaming = true;
         lane.shown = false;
         if lane.live() {
@@ -159,6 +185,7 @@ impl PipeTracker {
             lane.redraws = lane.redraws.saturating_add(1);
             lane.line.clear();
             lane.text.clear();
+            lane.decoder = Decoder::default();
             if std::mem::take(&mut lane.streaming) {
                 out.extend_from_slice(b"\r\n");
                 if self.occupied == Some(i) {
@@ -177,7 +204,8 @@ impl PipeTracker {
             return;
         }
         if lane.streaming {
-            self.stream_on(i, run, out);
+            let run = lane.next_piece(run);
+            self.stream_on(i, &run, out);
             return;
         }
         lane.line.extend_from_slice(run);
@@ -203,18 +231,24 @@ impl PipeTracker {
 
     fn end_line(&mut self, i: usize, now_ms: f64, newline: &[u8], out: &mut Vec<u8>) {
         let lane = &mut self.lanes[i];
-        let text = String::from_utf8_lossy(&lane.text).into_owned();
+        let text = decode(&lane.text, lane.sink.code_page);
         let ts = if lane.text.is_empty() { now_ms } else { lane.content_ms };
         let redraws = lane.redraws;
         let (delta, _) = self.rec.push(lane.kind, ts, &text, redraws);
 
         if self.lanes[i].guttered() {
-            if !self.lanes[i].streaming {
-                self.claim_row(i, out);
-                self.push_line_start(i, delta, out);
+            if self.lanes[i].streaming {
                 let lane = &mut self.lanes[i];
-                let line = std::mem::take(&mut lane.line);
-                lane.sgr.scan(&line);
+                let rest = lane.decoder.finish(lane.sink.code_page);
+                if !rest.is_empty() {
+                    self.stream_on(i, rest.as_bytes(), out);
+                }
+            } else {
+                self.claim_row(i, out);
+                let line = std::mem::take(&mut self.lanes[i].line);
+                let line = self.lanes[i].complete_line(line);
+                self.push_line_start(i, delta, &line, out);
+                self.lanes[i].sgr.scan(&line);
             }
             let lane = &self.lanes[i];
             // A row of a streamed line can have been ended by the other stream.
@@ -244,7 +278,7 @@ impl PipeTracker {
         if !lane.live() || lane.streaming || lane.line.is_empty() {
             return;
         }
-        let text = String::from_utf8_lossy(&lane.line);
+        let text = Decoder::default().push(&lane.line, lane.sink.code_page);
         // `strip_ansi` turns a tab into one blank, on screen it takes up to 8 columns.
         let tabs = lane.line.iter().filter(|&&b| b == b'\t').count();
         let width = strip_ansi(&text, MAX_BUFFERED_LINE).width() + 7 * tabs;
@@ -258,12 +292,14 @@ impl PipeTracker {
         self.claim_row(i, out);
         let delta = self.rec.since_last(now_ms);
         if width + usize::from(GUTTER_WIDTH) >= usize::from(self.cols) {
-            let plain = strip_ansi(&String::from_utf8_lossy(&self.lanes[i].line), 1000);
+            let plain = strip_ansi(&text, 1000);
             let room = usize::from(self.cols.saturating_sub(GUTTER_WIDTH + 1));
             out.extend_from_slice(self.style.first(delta).as_bytes());
             out.extend_from_slice(truncate_display_width(&plain, room).as_bytes());
         } else {
-            self.push_line_start(i, delta, out);
+            let lane = &self.lanes[i];
+            let bytes = if lane.sink.wants_text() { text.as_bytes() } else { &lane.line };
+            self.push_line_start(i, delta, bytes, out);
             if self.style.color {
                 out.extend_from_slice(b"\x1b[0m");
             }
@@ -362,6 +398,10 @@ impl OutputHandler for PipeTracker {
             }
             sink.write(&out);
         }
+    }
+
+    fn reader_gone(&self, stream: StreamKind) -> bool {
+        self.lanes[lane_index(stream)].sink.gone
     }
 
     fn resize(&mut self, cols: u16, _rows: u16) {

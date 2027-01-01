@@ -1,6 +1,6 @@
 //! Stores the timed lines of a run with bounded memory.
 
-use super::ansi::strip_escapes;
+use super::ansi::strip_ansi;
 use super::RecordedOutput;
 use crate::model::{StreamKind, TimedLine};
 
@@ -62,10 +62,24 @@ impl Recorder {
         }
     }
 
+    /// The line got a new text after it was completed. While it is the newest one, that is
+    /// what was waited for. Returns its new delta in this case.
+    pub fn touch(&mut self, id: LineId, now_ms: f64) -> Option<f64> {
+        if self.held.is_some() || id.0 + 1 != self.lines.len() {
+            return None;
+        }
+        let line = self.lines.last_mut()?;
+        let later = (now_ms - line.ts_ms).max(0.0);
+        line.ts_ms += later;
+        line.delta_ms += later;
+        self.last_ts_ms = line.ts_ms;
+        Some(line.delta_ms)
+    }
+
     /// The line changed on screen after it was completed.
     pub fn set_text(&mut self, id: LineId, raw: &str) {
         let text = clean(raw);
-        if let Some(line) = self.lines.get_mut(id.0).filter(|_| !text.trim_end().is_empty()) {
+        if let Some(line) = self.lines.get_mut(id.0).filter(|_| !text.is_empty()) {
             line.text = text;
         }
     }
@@ -77,29 +91,20 @@ impl Recorder {
         }
     }
 
-    /// Append the next row of a line that wrapped at the terminal edge.
-    pub fn append(&mut self, id: LineId, raw: &str) {
-        if let Some(line) = self.lines.get_mut(id.0) {
-            // Anything longer was cut already.
-            if line.text.chars().count() <= MAX_TEXT_CHARS {
-                line.text = clean(&format!("{}{raw}", line.text));
-            }
-        }
-    }
-
     pub fn take(&mut self) -> RecordedOutput {
         let mut lines = std::mem::take(&mut self.lines);
-        for line in &mut lines {
-            line.text.truncate(line.text.trim_end().len());
+        // The last line shows when the output ended, not when the cap was reached.
+        if let Some(held) = self.held.take() {
+            lines.push(held);
+            self.dropped -= 1;
         }
         RecordedOutput { lines, dropped_lines: std::mem::take(&mut self.dropped) }
     }
 }
 
-/// Plain text, cut to the length that is stored. Blanks at the end stay until the
-/// recording is handed over, because more text may follow after a wrap.
+/// Plain text, cut to the length that is stored.
 fn clean(raw: &str) -> String {
-    strip_escapes(raw, MAX_TEXT_CHARS)
+    strip_ansi(raw, MAX_TEXT_CHARS)
 }
 
 #[cfg(test)]
@@ -129,6 +134,34 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_the_output_is_kept() {
+        let mut r = Recorder::new(3);
+        for i in 0..100 {
+            r.push(StreamKind::Stdout, i as f64, &format!("l{i}"), 0);
+        }
+        let out = r.take();
+        let last = out.lines.last().unwrap();
+        assert_eq!((out.lines.len(), last.text.as_str(), last.ts_ms), (4, "l99", 99.0));
+        assert_eq!(out.dropped_lines, 96);
+    }
+
+    #[test]
+    fn only_the_newest_line_gets_a_new_time() {
+        let mut r = Recorder::new(2);
+        let (_, a) = r.push(StreamKind::Pty, 100.0, "a", 0);
+        assert_eq!(r.touch(a.unwrap(), 400.0), Some(400.0));
+        assert_eq!(r.since_last(500.0), 100.0);
+        let (delta, b) = r.push(StreamKind::Pty, 500.0, "b", 0);
+        assert_eq!(delta, 100.0);
+        assert_eq!(r.touch(a.unwrap(), 600.0), None);
+        // Something that is not stored follows.
+        r.push(StreamKind::Pty, 510.0, "c", 0);
+        assert_eq!(r.touch(b.unwrap(), 600.0), None);
+        let times: Vec<_> = r.take().lines.iter().map(|l| (l.ts_ms, l.delta_ms)).collect();
+        assert_eq!(times, [(400.0, 400.0), (500.0, 100.0), (510.0, 10.0)]);
+    }
+
+    #[test]
     fn redraw_updates_text() {
         let mut r = Recorder::new(3);
         let (_, id) = r.push(StreamKind::Pty, 1.0, "0%", 2);
@@ -142,16 +175,12 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_rows_are_joined() {
+    fn long_lines_are_cut() {
         let mut r = Recorder::new(3);
-        let (_, id) = r.push(StreamKind::Pty, 1.0, "one ", 0);
-        r.append(id.unwrap(), "two… ");
-        r.append(id.unwrap(), "three  ");
-        let (_, long) = r.push(StreamKind::Pty, 1.0, &"x".repeat(MAX_TEXT_CHARS), 0);
-        r.append(long.unwrap(), "y");
-        r.append(long.unwrap(), "z");
+        r.push(StreamKind::Pty, 1.0, &"x".repeat(MAX_TEXT_CHARS), 0);
+        r.push(StreamKind::Pty, 1.0, &"x".repeat(MAX_TEXT_CHARS + 1), 0);
         let out = r.take();
-        assert_eq!(out.lines[0].text, "one two… three");
+        assert_eq!(out.lines[0].text, "x".repeat(MAX_TEXT_CHARS));
         assert_eq!(out.lines[1].text, format!("{}…", "x".repeat(MAX_TEXT_CHARS)));
     }
 }

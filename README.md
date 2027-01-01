@@ -13,7 +13,7 @@
 
 <p align="center"><sub>A real recording, played back faster. The times shown are the measured ones.</sub></p>
 
-`npm run ci` takes 24 seconds. Which part? The log does not say, and a profiler only looks inside one
+`npm run ci` takes 20 seconds. Which part? The log does not say, and a profiler only looks inside one
 program. lagtree wraps the whole command and watches everything it starts, with nothing to configure and
 no administrator rights.
 
@@ -84,7 +84,9 @@ lagtree diff
 <img src="assets/diff.svg" alt="Comparison of two runs of npm run ci, before and after running the steps in parallel" width="900">
 
 One run each way can mislead you. Use `--runs 5` to record the median of several runs; `diff` then says
-whether the change is larger than the spread between runs.
+whether the change is larger than the spread between runs. Nobody can answer a prompt then, so repeated runs use
+pipes instead of a terminal. Many programs hold their output back in a pipe; add `--pty` if the delays between
+lines matter to you.
 
 ## Everyday use
 

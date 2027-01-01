@@ -33,7 +33,8 @@ stdout instead, the command's output moves to stderr, and the usual report is on
 there if stderr is a terminal.
 
 The exit status is that of the command. lagtree's own failures are 127 (command not
-found), 126 (command cannot be executed), 125 (other errors) and 2 (wrong usage).";
+found), 126 (command cannot be executed), 125 (other errors) and 2 (wrong usage).
+last, list, diff and replay exit with 1 if they fail.";
 
 /// Show where a slow command spends its time: between output lines, and in which
 /// subprocesses.
@@ -79,7 +80,8 @@ struct RunArgs {
     #[arg(long, conflicts_with = "pty")]
     pipe: bool,
 
-    /// Connect the command to a pseudo terminal [default: if lagtree runs in a terminal]
+    /// Connect the command to a pseudo terminal [default: if lagtree runs in a terminal and
+    /// the command runs only once]
     #[arg(long)]
     pty: bool,
 

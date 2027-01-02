@@ -75,6 +75,8 @@ For maintainers:
 4. Push the tag: `git tag vx.y.z && git push origin vx.y.z`.
 5. When the release is out, set the new version and checksums in
    [homebrew-tap](https://github.com/Noamcelermajer/homebrew-tap).
+6. Check out the tag and run `cargo publish --locked`. A version on crates.io can never be
+   replaced, so do this last.
 
 The release workflow compares the tag with `Cargo.toml`, runs the tests, builds the archives
 for all four targets, writes `SHA256SUMS.txt`, attests the build and creates the GitHub

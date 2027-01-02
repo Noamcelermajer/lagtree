@@ -37,15 +37,16 @@ curl -fsSL https://raw.githubusercontent.com/Noamcelermajer/lagtree/main/install
 brew install Noamcelermajer/tap/lagtree
 ```
 
-**Cargo** (any platform with Rust 1.85+)
+**Cargo** (Windows, Linux and macOS, builds from source with Rust 1.85 or newer)
 
 ```sh
 cargo install --locked lagtree
 ```
 
-The scripts and Homebrew download the archive for your system from the
+Both scripts download the archive for your system from the
 [latest release](https://github.com/Noamcelermajer/lagtree/releases/latest), check its SHA-256 sum and
-install one binary for your user only. You can also download an archive yourself, or build from source:
+install one binary for your user only. You can also download an archive yourself, or build the newest
+code from `main`:
 
 ```sh
 cargo install --locked --git https://github.com/Noamcelermajer/lagtree
